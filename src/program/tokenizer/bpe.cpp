@@ -439,6 +439,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
         const char* line_end = mp;
         if (mp < mend) ++mp;
         if (line_end > line_start && line_end[-1] == '\r') --line_end;   // a merges.txt saved with CRLF line ends
+        if (line_end == line_start) { --rank; continue; }   // tolerate blank lines (trailing newline in embedded blobs)
         if (sp_ptr == nullptr || sp_ptr >= line_end || bad_pair) {
             err = "merges.txt: line " + std::to_string(rank) + " is not a pair";
             return false;
