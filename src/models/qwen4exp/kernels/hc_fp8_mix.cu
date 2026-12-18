@@ -180,6 +180,12 @@ void launch_stream_up(const Read& r, Mode mode, Scratch s, cudaStream_t stream, 
 }
 
 void launch_stream(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 120
+    basalt::log::error("basalt", "hc_fp8_mix: this build's CUDA arch lacks the block-scaled FP8 tensor-core "
+                                 "instructions (sm_120a / sm_121a) the hyper-connection mix multiplies with");
+    std::exit(1);
+#endif
+
     launch_stream_down(r, mode, s, stream);
     launch_stream_up(r, mode, s, stream, false);
 }
@@ -209,6 +215,12 @@ void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream, bool
 }
 
 void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bool dependent_down) {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 120
+    basalt::log::error("basalt", "hc_fp8_mix: this build's CUDA arch lacks the block-scaled FP8 tensor-core "
+                                 "instructions (sm_120a / sm_121a) the hyper-connection mix multiplies with");
+    std::exit(1);
+#endif
+
     const int m = r.in.columns;
     const bool inject = r.inject != nullptr;
     with_mode(mode, [&]<Mode M>() {
