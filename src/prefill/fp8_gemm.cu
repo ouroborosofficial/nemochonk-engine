@@ -135,6 +135,7 @@ __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^
 // BF16: the outputs are BF16 (Store rounds the product, Add widens the BF16 residual, adds in fp32 and rounds once)
 template <bool BF16>
 __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Args p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     extern __shared__ __align__(1024) unsigned char raw[];
     unsigned char* act = raw;
     unsigned char* wt = raw + ACT_BYTES;
@@ -335,6 +336,10 @@ __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Arg
                 }
             }
     }
+#elif defined(__CUDA_ARCH__)
+    // the block-scaled FP8 mma is sm_120a / sm_121a only; the host entries refuse the product on a build without it
+    __trap();
+#endif
 }
 
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
@@ -509,6 +514,13 @@ void tmap_out(TmaDesc* out, void* dst, int64_t rows, int64_t tokens, int64_t ld)
 
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi, void* stream) {
     if (rows <= 0 || nseg < 1) return;
+#ifndef BASALT_CUDA_FP4
+    // the product's block-scaled FP8 mma has no device code in this build (sm_120a / sm_121a only); the
+    // quantization entry points above remain valid
+    basalt::log::error("basalt", "prefill fp8: this build's CUDA arch lacks the FP8 block-scaled tensor-core "
+                                 "instructions (sm_120a / sm_121a); the FP8 prompt GEMM is unavailable");
+    std::exit(1);
+#endif
     if (nseg > MAX_SEG || w_cols % 64 != 0) {
         basalt::log::error("basalt", "prefill fp8: %d segments of %lld columns", nseg, (long long) w_cols);
         std::exit(1);

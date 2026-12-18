@@ -173,6 +173,7 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
 // used for both.
 template <bool GATHER, bool SWIGLU, bool FLAT = false, bool TWO = false>
 __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     constexpr int TM = TWO ? 2 : 1, NS = stages<TM>();
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kBlockTiles * kTileTokens];
@@ -326,6 +327,11 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                 for (int r = 0; r < 4; ++r) *(float2*) (out + 8 * r) = make_float2(acc[mt][r][2 * h] * g, acc[mt][r][2 * h + 1] * g);
             }
         }
+#elif defined(__CUDA_ARCH__)
+    // the block-scaled FP4 mma this kernel multiplies with is sm_120a / sm_121a only; the host entries
+    // refuse the product on a build without it
+    __trap();
+#endif
 }
 
 // 256 weight rows x 128 tokens (2 tiles), 2 activation terms, 2 pipeline stages (76 KiB smem): halves activation
@@ -379,6 +385,7 @@ __device__ __forceinline__ void load_stage256(int stage, int kt, uint8_t* smem, 
 
 template <bool GATHER, bool SWIGLU>
 __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kBlockTiles * kTileTokens];
     const int rb = blockIdx.x, y = blockIdx.y;
@@ -536,6 +543,10 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
                 for (int r = 0; r < 8; ++r) *(float2*) (out + 8 * r) = make_float2(acc[mt][r][2 * h] * g, acc[mt][r][2 * h + 1] * g);
             }
         }
+#elif defined(__CUDA_ARCH__)
+    // the block-scaled FP4 mma this kernel multiplies with is sm_120a / sm_121a only
+    __trap();
+#endif
 }
 
 __global__ void tails_kernel(GemmArgs a, size_t off, int n, float* dst) {

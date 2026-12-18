@@ -95,7 +95,14 @@ __device__ __forceinline__ unsigned s8x2_bf16(unsigned x) {
 }
 __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
     unsigned d;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
+#elif defined(__CUDA_ARCH__)
+    // packed bf16x2 arithmetic is sm_90+: the intrinsic widens the halves exactly, multiplies in fp32 and rounds
+    // once to bf16 on the older archs, which is the same bits for products bf16 holds exactly
+    const __nv_bfloat162 r = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&a), *reinterpret_cast<const __nv_bfloat162*>(&b));
+    d = *reinterpret_cast<const uint32_t*>(&r);
+#endif
     return d;
 }
 __device__ __forceinline__ uint4 ld_nc16(const void* p) {

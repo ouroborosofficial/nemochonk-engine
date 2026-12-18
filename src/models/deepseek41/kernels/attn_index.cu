@@ -109,10 +109,17 @@ namespace {
 // The index keys of the groups the call closed.
 void index_keys(const CompressArgs& a, const float* pre, const int32_t* row_of, const int32_t* pos, int n_tokens,
                 cudaStream_t s) {
+#if !defined(BASALT_CUDA_CC) || BASALT_CUDA_CC >= 90
     index_key_kernel<<<dim3(kKeyBlocks, n_tokens), 32 * kKeyRows, 0, s>>>(pre, row_of, pos, a.ratio, a.rms_eps, a.w_idx_k,
                                                                           a.idx_k_norm_w, a.rope_freq, a.comp_ik,
                                                                           a.format == CacheFormat::Fp8);
     check_launch("index_key");
+#else
+    // the key kernel finishes its projection across the cluster's distributed shared memory (sm_90+); this
+    // build has no device code for it, and the indexer cannot produce its keys without it
+    throw std::runtime_error("deepseek41 indexer: this build's CUDA arch lacks the thread-block clusters the "
+                             "index key projection needs (sm_90+)");
+#endif
 }
 }  // namespace
 
@@ -242,10 +249,20 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
     const int n_blk = (a.n_comp + a.block_size - 1) / a.block_size;
     const float w_scale = 1.0f / sqrtf((float) (kIdxHeads * kIdxDim));
     if (a.format == CacheFormat::Fp8 && a.mode == IndexMode::Level2) {
+#ifndef BASALT_CUDA_FP4
+        // the tensor-core scorer's block-scaled FP4 mma has no device code in this build (sm_120a / sm_121a only)
+        throw std::runtime_error("deepseek41 indexer: this build's CUDA arch lacks the FP4 block-scaled tensor-core "
+                                 "instructions (sm_120a / sm_121a) the fp8 index cache's scorer needs");
+#endif
         run_level2_tc(a, w.iq, w.iw, pos, n_tokens, w_scale, w.scores, s);
         return;
     }
     if (a.format == CacheFormat::Fp8) {
+#ifndef BASALT_CUDA_FP4
+        // the tensor-core scorer's block-scaled FP4 mma has no device code in this build (sm_120a / sm_121a only)
+        throw std::runtime_error("deepseek41 indexer: this build's CUDA arch lacks the FP4 block-scaled tensor-core "
+                                 "instructions (sm_120a / sm_121a) the fp8 index cache's scorer needs");
+#endif
         const int n_tiles = (a.n_comp + kTcRows - 1) / kTcRows;
         const int sms = device_sms();
         if (n_tokens == 1) {
@@ -369,6 +386,11 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
                                                           a.block_size, w.blk_ok);
     // the fp16 cache keeps idx_score_kernel
     if (a.format == CacheFormat::Fp8) {
+#ifndef BASALT_CUDA_FP4
+        // the tensor-core scorer's block-scaled FP4 mma has no device code in this build (sm_120a / sm_121a only)
+        throw std::runtime_error("deepseek41 indexer: this build's CUDA arch lacks the FP4 block-scaled tensor-core "
+                                 "instructions (sm_120a / sm_121a) the fp8 index cache's scorer needs");
+#endif
         const int n_tiles = (a.n_comp + kTcRows - 1) / kTcRows;
         const int gy = (n_tokens + kTcTok - 1) / kTcTok;
         const int gx = std::max(1, std::min(n_tiles, gy == 1 ? 2 * device_sms() : kTcScoreBlocks));

@@ -61,6 +61,14 @@ void rebase(const int32_t* bounds, int n, int32_t* out, void* stream) {
 void quantize(const float* x, const int32_t* ids, const int32_t* bounds, const int32_t* tile_off, int n, void* a4,
               float* gs, int64_t cols, int64_t ld, int64_t rows, void* stream, bool two) {
     if (rows <= 0) return;
+
+#ifndef BASALT_CUDA_FP4
+    // the fp4 quantization codes and the product's block-scaled FP4 mma are sm_120a / sm_121a only; this
+    // build has no device code for them
+    basalt::log::error("basalt", "prefill fp4: this build's CUDA arch lacks the FP4 instructions (sm_120a / "
+                                 "sm_121a); the FP4 prompt pipeline is unavailable");
+    std::exit(1);
+#endif
     const unsigned grid = (unsigned) ((rows + 7) / 8);
     const cudaStream_t s = (cudaStream_t) stream;
     if (two) {
@@ -80,6 +88,14 @@ void quantize(const float* x, const int32_t* ids, const int32_t* bounds, const i
 void quantize_f16(const uint16_t* x, const int32_t* bounds, const int32_t* tile_off, int n, void* a4,
                   float* gs, int64_t cols, int64_t ld, int64_t rows, void* stream) {
     if (rows <= 0) return;
+
+#ifndef BASALT_CUDA_FP4
+    // the fp4 quantization codes and the product's block-scaled FP4 mma are sm_120a / sm_121a only; this
+    // build has no device code for them
+    basalt::log::error("basalt", "prefill fp4: this build's CUDA arch lacks the FP4 instructions (sm_120a / "
+                                 "sm_121a); the FP4 prompt pipeline is unavailable");
+    std::exit(1);
+#endif
     const unsigned grid = (unsigned) ((rows + 7) / 8);
     const cudaStream_t s = (cudaStream_t) stream;
     if (cols == 1152 || cols == 1536) quantize_f16_kernel<3><<<grid, 256, 0, s>>>(x, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
@@ -90,6 +106,14 @@ void quantize_f16(const uint16_t* x, const int32_t* bounds, const int32_t* tile_
 
 void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream) {
     if (tokens <= 0) return;
+
+#ifndef BASALT_CUDA_FP4
+    // the fp4 quantization codes and the product's block-scaled FP4 mma are sm_120a / sm_121a only; this
+    // build has no device code for them
+    basalt::log::error("basalt", "prefill fp4: this build's CUDA arch lacks the FP4 instructions (sm_120a / "
+                                 "sm_121a); the FP4 prompt pipeline is unavailable");
+    std::exit(1);
+#endif
     const unsigned grid = (unsigned) ((tokens + 7) / 8);
     const cudaStream_t s = (cudaStream_t) stream;
     if (cols == 2560) quantize_kernel<5, true, false, uint16_t><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
@@ -103,6 +127,14 @@ size_t token_bytes(int64_t tokens, int64_t cols) { return (size_t) tokens * (siz
 void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream,
                      bool two) {
     if (tokens <= 0) return;
+
+#ifndef BASALT_CUDA_FP4
+    // the fp4 quantization codes and the product's block-scaled FP4 mma are sm_120a / sm_121a only; this
+    // build has no device code for them
+    basalt::log::error("basalt", "prefill fp4: this build's CUDA arch lacks the FP4 instructions (sm_120a / "
+                                 "sm_121a); the FP4 prompt pipeline is unavailable");
+    std::exit(1);
+#endif
     const unsigned grid = (unsigned) ((tokens + 7) / 8);
     const cudaStream_t s = (cudaStream_t) stream;
     if (two) {
@@ -154,6 +186,14 @@ template <bool GATHER, bool SWIGLU> void launch256(const GemmArgs& a, dim3 grid,
 }
 
 void run(const Product& p, void* stream) {
+
+#ifndef BASALT_CUDA_FP4
+    // the fp4 quantization codes and the product's block-scaled FP4 mma are sm_120a / sm_121a only; this
+    // build has no device code for them
+    basalt::log::error("basalt", "prefill fp4: this build's CUDA arch lacks the FP4 instructions (sm_120a / "
+                                 "sm_121a); the FP4 prompt pipeline is unavailable");
+    std::exit(1);
+#endif
     if (p.base || p.blobs) {   // a layer's experts in one launch
         if (p.n <= 0 || p.blocks <= 0) return;
         if ((p.ids != nullptr) != p.swiglu || !p.blk_off) {
@@ -216,6 +256,14 @@ int run_length(const Group& g, int i0, int64_t row_cap) {
 }
 
 void run_experts(const Group& g, int i0, int n, void* stream) {
+
+#ifndef BASALT_CUDA_FP4
+    // the fp4 quantization codes and the product's block-scaled FP4 mma are sm_120a / sm_121a only; this
+    // build has no device code for them
+    basalt::log::error("basalt", "prefill fp4: this build's CUDA arch lacks the FP4 instructions (sm_120a / "
+                                 "sm_121a); the FP4 prompt pipeline is unavailable");
+    std::exit(1);
+#endif
     const int kN = g.n_embd, kFF = g.ff;
     if (kN <= 0 || kFF <= 0) { basalt::log::error("basalt", "prefill fp4: the group names no expert widths"); std::exit(1); }
     const int32_t* bh = g.bounds_host + i0;
@@ -252,6 +300,14 @@ int run_group(const Group& g, int64_t row_cap, void* stream) {
 }
 
 void run_batch(const Batch& b, void* stream) {
+
+#ifndef BASALT_CUDA_FP4
+    // the fp4 quantization codes and the product's block-scaled FP4 mma are sm_120a / sm_121a only; this
+    // build has no device code for them
+    basalt::log::error("basalt", "prefill fp4: this build's CUDA arch lacks the FP4 instructions (sm_120a / "
+                                 "sm_121a); the FP4 prompt pipeline is unavailable");
+    std::exit(1);
+#endif
     if (b.n <= 0 || b.total_rows <= 0) return;
     if (b.n > kMaxBatch) {
         basalt::log::error("basalt", "prefill fp4: batch of %d experts exceeds %d", b.n, kMaxBatch);

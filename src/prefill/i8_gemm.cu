@@ -172,6 +172,7 @@ __device__ __forceinline__ void decode_planes(unsigned char* ws, int tid) {
 
 template <class C>
 __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ Args p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(1024) unsigned char raw[];
     unsigned char* act = raw;
     unsigned char* wt = raw + C::ACT;
@@ -410,6 +411,11 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                 }
             }
     });
+#elif defined(__CUDA_ARCH__)
+    // the kernel's TMA copies and cluster pipeline are sm_90a and later only; the host entries refuse the
+    // product on a build without them (the GEMV fallback below remains the int8 product there)
+    __trap();
+#endif
 }
 
 // The splits' sums of a split-K product added (exact in int32, so in any order) and stored as the GEMM's epilogue would:
@@ -795,6 +801,14 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
                     void* ws, size_t ws_bytes) {
     if (tokens <= 0 || nseg < 1) return;
     if (tokens <= kGemvMaxT) return gemv_segmented(seg, nseg, w_cols, act, tokens, epi, stream);
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90
+    // the tiled kernels' TMA copies and cluster pipeline are sm_90a and later; the GEMV fallback above covers
+    // the small token counts on every arch
+    basalt::log::error("basalt", "i8 gemm: this build's CUDA arch lacks the TMA/cluster instructions the tiled "
+                                 "int8 GEMM needs (sm_90+); %lld tokens is past the portable GEMV path's %d",
+                       (long long) tokens, (int) kGemvMaxT);
+    std::exit(1);
+#endif
     int64_t rows = 0;
     check(seg, nseg, w_cols, tokens, rows);
     const cudaStream_t st = (cudaStream_t) stream;

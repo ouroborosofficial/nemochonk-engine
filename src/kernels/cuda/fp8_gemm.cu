@@ -136,6 +136,13 @@ void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
 }
 
 void check(const Fp8A8Gemm& g) {
+#ifndef BASALT_CUDA_FP4
+    // every schedule's mma is the block-scaled FP8 kind (sm_120a / sm_121a only); this build has no device
+    // code for them. The activation quantizers above remain valid.
+    basalt::log::error("basalt", "fp8 gemm: this build's CUDA arch lacks the FP8 block-scaled tensor-core "
+                                 "instructions (sm_120a / sm_121a); the FP8 GEMM is unavailable");
+    std::exit(1);
+#endif
     if (g.x == nullptr || g.x_scales == nullptr || g.w == nullptr || g.w_scales == nullptr || g.tokens <= 0 ||
         g.k % 128 != 0 || g.rows % 64 != 0) {
         basalt::log::error("basalt", "fp8 gemm: invalid operands (rows %d, k %d, tokens %d)", g.rows, g.k, g.tokens);

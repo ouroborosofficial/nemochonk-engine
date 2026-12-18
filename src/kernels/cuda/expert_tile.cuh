@@ -95,8 +95,16 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], 
 // the max with 0 (max takes the other operand of a NaN).
 __device__ __forceinline__ uint32_t ue4m3_f16x2(uint32_t x) {
     uint32_t d;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     asm("{ .reg .b32 r, z; .reg .b16 t; prmt.b32 r, %1, 0, 0x4400; cvt.u16.u32 t, r; cvt.rn.f16x2.e4m3x2 %0, t;"
         " and.b32 %0, %0, 0x7FFF7FFF; mov.b32 z, 0; max.f16x2 %0, %0, z; }" : "=r"(d) : "r"(x));
+#elif defined(__CUDA_ARCH__)
+    // below sm_89 the fp8 conversion instruction does not exist; the headers' software conversion is the same bits
+    const uint32_t r = __byte_perm(x, 0, 0x4400);
+    const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (r & 0xFFFFu), __NV_E4M3);
+    const uint32_t v = *reinterpret_cast<const uint32_t*>(&hr) & 0x7FFF7FFFu;
+    asm("{ .reg .b32 z; mov.b32 z, 0; max.f16x2 %0, %1, z; }" : "=r"(d) : "r"(v));
+#endif
     return d;
 }
 // MXFP8's UE8M0 block scale (0xFF as 0, 0 as 2^-127)

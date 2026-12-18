@@ -56,6 +56,7 @@ __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((r
 template <int KS>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
@@ -63,6 +64,10 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                    "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+#elif defined(__CUDA_ARCH__)
+    // the block-scaled mma is sm_120a / sm_121a only; run() refuses the call before this kernel ever launches
+    __trap();
+#endif
 }
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
@@ -519,6 +524,13 @@ void write_table(const BlobTable& t, unsigned long long* dst, void* stream) {
 
 void run(const Product& p, void* stream) {
     if (p.blocks <= 0 || p.n <= 0) return;
+#ifndef BASALT_CUDA_FP4
+    // the GEMM's block-scaled mma has no device code in this build (sm_120a / sm_121a only): a pack with
+    // block_mxfp8 experts cannot run its prompt path here, and the quantization entry points above remain valid
+    basalt::log::error("basalt", "prefill mxfp8: this build's CUDA arch lacks the FP8 block-scaled tensor-core "
+                                 "instructions (sm_120a / sm_121a); the MXFP8 expert product is unavailable");
+    std::exit(1);
+#endif
     if (p.w_rows % kBR != 0 || p.w_cols % kBK != 0 || p.n > 1024) {
         basalt::log::error("basalt", "prefill mxfp8: bad shape [%lld x %lld] n=%d",
                            (long long) p.w_rows, (long long) p.w_cols, p.n);

@@ -175,6 +175,7 @@ template <int N, class F> __device__ __forceinline__ void with_live(int live, F&
 // BF: the plain product's dst is BF16, rounded once (Add widens it, adds in fp32 and rounds once).
 template <bool SWIGLU, bool ADD, bool BF = false>
 __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Params p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     constexpr int branches = SWIGLU ? 2 : 1;
     constexpr int loaded_rows = kBR / branches;
     extern __shared__ __align__(128) unsigned char shared_bytes[];
@@ -466,6 +467,11 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                 }
             }
     }
+#elif defined(__CUDA_ARCH__)
+    // the block-scaled FP4 mma, the TMA pipeline and setmaxnreg are sm_120a / sm_121a (partly sm_90a) only;
+    // the host entries refuse the product on a build without them
+    __trap();
+#endif
 }
 
 // One warp per token row (and per padding row of the last scale tile).  Token scale g = amax / (6 * 448); per 16 values
@@ -572,8 +578,12 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             unsigned short c;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
             asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
                 : "=h"(c) : "f"(v[2 * j] * inv), "f"(v[2 * j + 1] * inv));   // the first source is the high nibble
+#elif defined(__CUDA_ARCH__)
+            __trap();   // the fp4 conversion is sm_120a / sm_121a only; the fp4 product it feeds is too
+#endif
             w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
         }
         *reinterpret_cast<uint2*>(codes + r * (cols / 2) + 8 * b) = make_uint2(w[0], w[1]);
@@ -626,6 +636,13 @@ int64_t padded(int64_t tokens) { return (tokens + kBT - 1) / kBT * kBT; }
 
 template <bool SWIGLU, bool ADD, bool BF = false> void launch(Params p, const void* w0, const void* w1, int64_t rows, int64_t K,
                                              const void* act, int64_t tokens, cudaStream_t s) {
+#ifndef BASALT_CUDA_FP4
+    // the product's block-scaled FP4 mma has no device code in this build (sm_120a / sm_121a only); the
+    // quantization entry points remain valid
+    basalt::log::error("basalt", "fp4 dense: this build's CUDA arch lacks the FP4 block-scaled tensor-core "
+                                 "instructions (sm_120a / sm_121a); the FP4 prompt GEMM is unavailable");
+    std::exit(1);
+#endif
     constexpr int loaded_rows = kBR / (SWIGLU ? 2 : 1);
     static std::atomic<bool> configured[64];   // the shared-memory opt-in is per device and per kernel
     int dev = 0;

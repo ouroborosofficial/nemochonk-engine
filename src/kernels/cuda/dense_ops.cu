@@ -140,9 +140,16 @@ void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, cons
         std::exit(1);
     }
     const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S);
+#if !defined(BASALT_CUDA_CC) || BASALT_CUDA_CC >= 90
     if (HV == 32) gdn_gating_proj_kernel<float, 32><<<grid, 128, 0, (cudaStream_t) stream>>>(x, w_ab, dt, ssm_a, gate, beta, T, K);
     else gdn_gating_proj_kernel<float, 48><<<grid, 128, 0, (cudaStream_t) stream>>>(x, w_ab, dt, ssm_a, gate, beta, T, K);
     check("gdn_gating_proj");
+#else
+    // the kernel reduces across its cluster's distributed shared memory (sm_90+); this build has no device code for it
+    basalt::log::error("basalt", "gdn_gating_proj: this build's CUDA arch lacks the thread-block clusters the "
+                                 "gating projection needs (sm_90+)");
+    std::exit(1);
+#endif
 }
 void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
@@ -152,10 +159,16 @@ void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, c
         std::exit(1);
     }
     const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S);
+#if !defined(BASALT_CUDA_CC) || BASALT_CUDA_CC >= 90
     const auto* xb = reinterpret_cast<const __nv_bfloat16*>(x);
     if (HV == 32) gdn_gating_proj_kernel<__nv_bfloat16, 32><<<grid, 128, 0, (cudaStream_t) stream>>>(xb, w_ab, dt, ssm_a, gate, beta, T, K);
     else gdn_gating_proj_kernel<__nv_bfloat16, 48><<<grid, 128, 0, (cudaStream_t) stream>>>(xb, w_ab, dt, ssm_a, gate, beta, T, K);
     check("gdn_gating_proj");
+#else
+    basalt::log::error("basalt", "gdn_gating_proj: this build's CUDA arch lacks the thread-block clusters the "
+                                 "gating projection needs (sm_90+)");
+    std::exit(1);
+#endif
 }
 
 }  // namespace basalt::kernels

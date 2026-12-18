@@ -100,6 +100,7 @@ __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^
 
 __global__ __launch_bounds__(160, 2)
 void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     constexpr int BT = 64, BR = 64, WT = 2, WR = 2;
     constexpr int WTOK = 32, WROW = 32, MT = 2, MR = 4;
     constexpr int ACT_B = ST * BT * BK, W_B = ST * BR * BK;
@@ -267,10 +268,16 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
             }
         }
     }
+#elif defined(__CUDA_ARCH__)
+    // the kernel's TMA copies and cluster pipeline are sm_90a and later only; the host entries refuse the
+    // product on a build without them
+    __trap();
+#endif
 }
 
 __global__ __launch_bounds__(512, 1)
 void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     constexpr int BT = 128, BR = 128, WR = 4;
     constexpr int WTOK = 32, WROW = 32, MT = 2, MR = 4;
     constexpr int ACT_B = ST * BT * BK, W_B = ST * BR * BK;
@@ -427,6 +434,10 @@ void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
             }
         }
     }
+#elif defined(__CUDA_ARCH__)
+    // the kernel's TMA copies and cluster pipeline are sm_90a and later only
+    __trap();
+#endif
 }
 
 __global__ void quantize_q8_planes_vec4_kernel(const float* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
@@ -661,6 +672,13 @@ void from_q8_0(const void* blocks, int64_t row0, int64_t rows, int64_t cols, int
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi,
                     void* stream) {
     if (rows <= 0 || nseg < 1) return;
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90
+    // the tiled kernels' TMA copies and cluster pipeline are sm_90a and later; the quantization entry points
+    // of this file remain valid on every arch
+    basalt::log::error("basalt", "prefill q8: this build's CUDA arch lacks the TMA/cluster instructions the tiled "
+                                 "q8 GEMM needs (sm_90+)");
+    std::exit(1);
+#endif
     if (nseg > MAX_SEG || w_cols % 64 != 0) {
         basalt::log::error("basalt", "prefill q8: %d segments of %lld columns", nseg, (long long) w_cols);
         std::exit(1);

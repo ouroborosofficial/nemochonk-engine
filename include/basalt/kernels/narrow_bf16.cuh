@@ -7,6 +7,7 @@
 // tests/kernels/narrow_bf16_parity.cu compares the two ways on every input.
 #pragma once
 
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #if defined(__CUDACC_VER_MAJOR__) && \
@@ -37,13 +38,23 @@ __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 through f16x2
 __device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
     unsigned f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     const unsigned short v = (unsigned short) x;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f) : "h"(v));
+#elif defined(__CUDA_ARCH__)
+    // below sm_89 the fp8 conversion instruction does not exist; the header's software conversion is the same bits
+    const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (x & 0xFFFFu), __NV_E4M3);
+    f = *reinterpret_cast<const unsigned*>(&hr);
+#else
+    const unsigned short v = (unsigned short) x;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f) : "h"(v));
+#endif
     return f16x2_bf16x2(f);
 }
 
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 through f16x2
 __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     unsigned f[4];
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
@@ -57,6 +68,11 @@ __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[
         : "r"(w));
 #pragma unroll
     for (int i = 0; i < 4; ++i) h[i] = f16x2_bf16x2(f[i]);
+#elif defined(__CUDA_ARCH__)
+    // the fp4 conversion instructions exist on sm_120a / sm_121a only; the launchers of the kernels that use
+    // them never select the NVFP4 path on a build without them
+    __trap();
+#endif
 }
 
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 (exact)
@@ -74,6 +90,7 @@ __device__ __forceinline__ unsigned e4m3x2_bf16x2(unsigned x) {
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 times the bf16x2 scale sc (exact:
 /// a code times a UE4M3 scale has at most five significant bits)
 __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, unsigned (&h)[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #if BASALT_CVT_BF16X2_NARROW
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
@@ -95,6 +112,10 @@ __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, un
     e2m1x8_bf16x2_via_f16(w, t);
 #pragma unroll
     for (int i = 0; i < 4; ++i) asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(h[i]) : "r"(t[i]), "r"(sc));
+#endif
+#elif defined(__CUDA_ARCH__)
+    // fp4 conversions and packed bf16x2 arithmetic are sm_120a / sm_121a only here (e2m1x8_bf16x2_via_f16, mul.rn.bf16x2)
+    __trap();
 #endif
 }
 

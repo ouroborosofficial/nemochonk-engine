@@ -229,6 +229,7 @@ idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
                     const int32_t* __restrict__ pos, int n_tokens,
                     const uint8_t* __restrict__ ik, int n_comp, int ratio,
                     float w_scale, float* __restrict__ scores) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     constexpr int kThreads = kTok * 64;
     extern __shared__ __align__(128) unsigned char tc_smem[];
     uint32_t* Bs = reinterpret_cast<uint32_t*>(tc_smem);
@@ -341,6 +342,11 @@ idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
         stage ^= 1;
     }
     cp_wait<0>();
+#elif defined(__CUDA_ARCH__)
+    // the block-scaled FP4 mma this scorer multiplies with is sm_120a / sm_121a only; indexer_rank refuses the
+    // fp8-cache scorer on a build without it (the fp16 cache's idx_score_kernel stays valid everywhere)
+    __trap();
+#endif
 }
 
 // Level-2 (or single-token full when cand_ids == nullptr) tensor-core scorer: scores token blockIdx.y's visible or
@@ -354,6 +360,7 @@ __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
     const uint8_t* __restrict__ ik, int n_comp, int ratio, int block_size,
     const int32_t* __restrict__ cand_ids, const int32_t* __restrict__ cand_n, float w_scale,
     float* __restrict__ scores) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     extern __shared__ __align__(128) unsigned char l2_smem[];
     uint32_t* Bs = reinterpret_cast<uint32_t*>(l2_smem);
     float* part = reinterpret_cast<float*>(Bs + (size_t) kBsStages * kTcRows * kIdxRowWords);
@@ -475,6 +482,11 @@ __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
         stage ^= 1;
     }
     cp_wait<0>();
+#elif defined(__CUDA_ARCH__)
+    // the block-scaled FP4 mma this scorer multiplies with is sm_120a / sm_121a only; indexer_rank refuses the
+    // fp8-cache scorer on a build without it (the fp16 cache's idx_score_kernel stays valid everywhere)
+    __trap();
+#endif
 }
 
 // Best score per block, plus 1e30 on the block holding the newest visible row.

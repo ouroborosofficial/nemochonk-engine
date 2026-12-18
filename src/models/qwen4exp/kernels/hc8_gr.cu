@@ -91,6 +91,8 @@ __host__ __device__ constexpr int log2_of(int p) { return p <= 1 ? 0 : 1 + log2_
 // partials in the cluster's shared memory, scaling each stream's by its rsqrt.  So each CTA moves one stream's
 // activations once, and nothing goes through global memory or atomics.  A thread takes 4-column slices, consecutive
 // threads consecutive slices (every load coalesced).  Cluster 0 writes rs.
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900   // clusters are sm_90+: the attribute does not parse, and
+// cooperative_groups has no cluster_group below it
 template <int TT>
 __device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
     namespace cg = cooperative_groups;
@@ -195,6 +197,7 @@ template <int TT>
 __global__ void __cluster_dims__(MAX_HC, 1, 1) __launch_bounds__(DOWN_THREADS) hc8_down_kernel(Hc8Gr p) {
     hc8_down<TT>(p, blockIdx.x, blockIdx.y);
 }
+#endif  // !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
 
 // One warp per output column d: the hc rows c*n + d as 16-byte chunks spread over the lanes, loaded before lo is staged in
 // shared memory; a lane reads its chunk's lo values in a rotated order so the lanes of a phase hit distinct banks.  Then
@@ -354,6 +357,14 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     // whole tiles of 8 tokens side by side in one launch pair, then the rest: every token's values are the same
     // operations whatever its tile or the window's width
     const int full = n_tok / TILE, rest = n_tok % TILE;
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90
+    // the down kernel reduces across its cluster's distributed shared memory (sm_90+); this build has no
+    // device code for it, and the up kernel consumes its output
+    basalt::log::error("basalt", "hc8_gr_read: this build's CUDA arch lacks the thread-block clusters the "
+                                 "hyper-connection read needs (sm_90+)");
+    std::exit(1);
+#endif
+#if !defined(BASALT_CUDA_CC) || BASALT_CUDA_CC >= 90
     if (full > 0) {
         p.t_base = 0;
         hc8_down_kernel<TILE><<<dim3((unsigned) MAX_HC, rows, (unsigned) full), DOWN_THREADS, 0, st>>>(p);
@@ -372,6 +383,7 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
         default: hc8_down_kernel<7><<<down_grid, DOWN_THREADS, 0, st>>>(p); hc8_up_kernel<7><<<up_grid, UP_THREADS, 0, st>>>(p); break;
     }
     static_assert(TILE == 8, "one instantiation per token count below a tile");
+#endif
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "hc8_gr_read: %s", cudaGetErrorString(e));

@@ -236,6 +236,7 @@ __device__ __forceinline__ float index_key_row(const uint16_t* __restrict__ w, c
 
 // Index key of a closed group: rms_norm(w_idx_k . comp) * norm_w, rotated at the group's first position. A cluster
 // of kKeyBlocks blocks per token splits the projection's rows; block 0 gathers them and finishes the key.
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900   // the __cluster_dims__ attribute does not parse below sm_90
 __global__ void __cluster_dims__(kKeyBlocks, 1, 1) __launch_bounds__(32 * kKeyRows)
 index_key_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__ row_of,
                  const int32_t* __restrict__ pos, int ratio, float eps,
@@ -276,6 +277,7 @@ index_key_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__
         put_idx(o, c, comp_ik, (size_t) row, packed);
     }
 }
+#endif  // !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
 
 }  // namespace
 }  // namespace basalt::models::deepseek41

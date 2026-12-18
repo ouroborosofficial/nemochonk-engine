@@ -2,9 +2,16 @@
 # Included right after project() by the root project and by the standalone tools/vision configuration.
 #
 #   BASALT_ARM64    ON when the target is Arm64: the CPU kernels are NEON. OFF on x86-64 (AVX2 / AVX-512).
-#   BASALT_CUDA_CC  120 (discrete Blackwell) or 121 (the integrated Blackwell of a system-on-chip).
-#                   It follows CMAKE_CUDA_ARCHITECTURES, which defaults to 121 on Arm64 and 120 elsewhere. The two are
+#   BASALT_CUDA_CC  the one compute capability the build's kernels are for, as CMAKE_CUDA_ARCHITECTURES names it:
+#                   120 (discrete Blackwell) or 121 (the integrated Blackwell of a system-on-chip) by default -
+#                   121 on Arm64 and 120 elsewhere - and 80 / 86 / 89 / 90 / 100 when the caller asks for an
+#                   Ampere, Ada, Hopper or datacenter-Blackwell card.  The CC and the CPU architecture are
 #                   independent: -DCMAKE_CUDA_ARCHITECTURES=120 on Arm64 builds for a discrete card in an Arm machine.
+#   BASALT_CUDA_FP4 ON when the CC's arch-specific ('a') target has the FP4 / block-scaled tensor-core
+#                   instructions: 120 and 121.  (sm_100a's fp4 conversions exist, but CUDA 13's block-scaled
+#                   mma.sync kinds are sm_120a / sm_121a only, so 100 builds compile the kernels out like the
+#                   older archs.)  Where it is OFF the FP4 kernels compile out, and the build keeps their
+#                   portable dequant paths.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$" OR "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}" MATCHES "^ARM64")
   set(BASALT_ARM64 ON)
 else()
@@ -24,14 +31,27 @@ endif()
 set(BASALT_CUDA_CC "")
 foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
   string(REGEX REPLACE "[-a].*$" "" _base "${_a}")     # 120-real / 121a are still 120 / 121
-  if(NOT _base MATCHES "^(120|121)$" OR (BASALT_CUDA_CC AND NOT _base STREQUAL BASALT_CUDA_CC))
-    message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': basalt builds for one compute capability, 12.0 or 12.1 (peer-arch kernels are compiled separately)")
+  if(NOT _base MATCHES "^(80|86|89|90|100|120|121)$" OR (BASALT_CUDA_CC AND NOT _base STREQUAL BASALT_CUDA_CC))
+    message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': basalt builds for one compute capability, 8.0 / 8.6 / 8.9 / 9.0 / 10.0 / 12.0 / 12.1 (peer-arch kernels are compiled separately)")
   endif()
   set(BASALT_CUDA_CC ${_base})
 endforeach()
-# the architecture of the targets that use the FP4 / block-scaled tensor-core instructions
-set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}a-real")
+# The architecture of the targets that use the FP4 / block-scaled tensor-core instructions.  As CUDA 13 spells them
+# (mma.sync's block-scaled kinds, the fp4 conversions of fp4_cvt.cuh) they exist only in the 'a' arch-specific variant
+# of consumer Blackwell - sm_120a, sm_121a - and Ampere / Ada / Hopper have no 'a' variant at all (sm_90a's own extras
+# are unrelated), so off 12.x the targets build for the plain arch and their FP4 / block-scaled device code compiles
+# out under the __CUDA_ARCH__ guards of the sources.
+if(BASALT_CUDA_CC MATCHES "^(120|121)$")
+  set(BASALT_CUDA_FP4 ON)
+  set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}a-real")
+else()
+  set(BASALT_CUDA_FP4 OFF)
+  set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}-real")
+endif()
 add_compile_definitions(BASALT_CUDA_CC=${BASALT_CUDA_CC})
+if(BASALT_CUDA_FP4)
+  add_compile_definitions(BASALT_CUDA_FP4=1)
+endif()
 # CMake's finder looks in lib/x64 on Windows (3.31), and CUDA's windows-arm64 packages lay their import libraries in
 # lib/arm64 beside it, so name the directory when the toolkit has one. A caller that named it is left alone.
 if(BASALT_ARM64 AND WIN32 AND NOT CUDAToolkit_LIBRARY_DIR AND CMAKE_CUDA_COMPILER)
