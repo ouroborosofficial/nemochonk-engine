@@ -61,7 +61,7 @@ public:
         std::vector<int> order;               // execution order: ready hits first, then fills, stable within each
     };
     struct HybridPlan {
-        static constexpr int kMaxReq = 160;
+        static constexpr int kMaxReq = 256;
         // Ready VRAM hits (static or finished dynamic LRU slots) for immediate GPU execution.
         Ref gpu_refs[kMaxReq];
         int gpu_idx[kMaxReq];

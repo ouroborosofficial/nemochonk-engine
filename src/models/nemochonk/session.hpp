@@ -272,7 +272,7 @@ private:
 
     // ---- Speculative decoding (T=2..8 batched verify + GDP rollback + native 1-layer repeated MTP) ----
     static constexpr int kMaxSpecWindow = 8;
-    static constexpr int kMaxBatchTokens = 16;
+    static constexpr int kMaxBatchTokens = 32;
     static constexpr int kSpecH2DRing = 64;
     int spec_cpu_ring_ = 0;
     bool spec_ws_ready_ = false;

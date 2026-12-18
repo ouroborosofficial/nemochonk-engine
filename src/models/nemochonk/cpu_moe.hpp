@@ -21,7 +21,7 @@ struct CpuExpertJob {
 };
 
 struct CpuBatchExpertJob {
-    static constexpr int kMaxTok = 16;
+    static constexpr int kMaxTok = 32;
     const uint8_t* blob = nullptr;   // [up_bytes | down_bytes] in host RAM
     int n_tok = 0;                   // 1..kMaxTok tokens routed to this expert
     int tok_idx[kMaxTok]{};          // row index in [0, B)
@@ -58,7 +58,7 @@ public:
 private:
     static constexpr int kMaxJobs = 16;
     static constexpr int kMaxBatchTok = CpuBatchExpertJob::kMaxTok;
-    static constexpr int kMaxBatchJobs = 160;
+    static constexpr int kMaxBatchJobs = 256;
     static constexpr int kMaxBatchPairs = kMaxBatchTok * 10;   // <= 160 token-expert pairs
     static constexpr int kMaxIn = 1024;
     static constexpr int kMaxFF = 4096;
