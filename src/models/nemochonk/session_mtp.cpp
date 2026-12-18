@@ -759,10 +759,19 @@ bool NemoSession::forward_multi_batch(NemoSession* const* sess, const model::Dec
                 return false;
             }
         }
-        if (s > 0 && Ti > 1 && ss->spec_logits_ != nullptr) {
+        if (s > 0 && ss->spec_logits_ != nullptr) {
             if (cudaMemcpyAsync(ss->spec_logits_, spec_logits_ + (size_t) o * (size_t) g.n_vocab,
                                 (size_t) Ti * (size_t) g.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, stream_) != cudaSuccess) {
                 err = "multi-batch logits copyback failed";
+                return false;
+            }
+        }
+        if (s > 0 && ss->pf_streams_ != nullptr) {
+            // rollback_kept reads rows [0,Ti) of the session's OWN pf_streams_; the multi-batch
+            // compute wrote them at [off,off+Ti) of the leader's.  Copy the slice across.
+            if (cudaMemcpyAsync(ss->pf_streams_, pf_streams_ + (size_t) o * kStreams * H,
+                                (size_t) Ti * kStreams * H * 2, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess) {
+                err = "multi-batch pf_streams copyback failed";
                 return false;
             }
         }

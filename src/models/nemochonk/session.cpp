@@ -512,10 +512,123 @@ model::Result NemoSession::decode_batch(model::ModelSession* const* sessions, co
     if (sessions == nullptr || reqs == nullptr || n < 1) {
         return {model::Status::Refused, "nemochonk: malformed decode_batch"};
     }
+    if (n == 1) {
+        if (sessions[0] == nullptr) return {model::Status::Error, "nemochonk: null session in decode_batch"};
+        return sessions[0]->decode_window(reqs[0]);
+    }
+
+    // True batched multi-session fast path: one dense-weight read across all rows of all sessions.
+    int total_t = 0;
+    bool fast = m_.spec() >= 2 && m_.expert_stream() != nullptr && m_.expert_stream()->enabled();
+    std::vector<NemoSession*> ss((size_t) n, nullptr);
     for (int i = 0; i < n; ++i) {
-        if (sessions[i] == nullptr) return {model::Status::Error, "nemochonk: null session in decode_batch"};
-        const model::Result r = sessions[i]->decode_window(reqs[i]);
-        if (!r.ok()) return r;
+        ss[(size_t) i] = dynamic_cast<NemoSession*>(sessions[i]);
+        const model::DecodeRequest& r = reqs[i];
+        if (ss[(size_t) i] == nullptr || r.tokens == nullptr || r.n_tokens < 1 || r.n_tokens > kMaxSpecWindow ||
+            r.pos < 0 || r.pos + r.n_tokens > ss[(size_t) i]->ctx_) {
+            fast = false;
+            break;
+        }
+        total_t += r.n_tokens;
+    }
+    if (fast && total_t >= 2 && total_t <= kMaxBatchTokens) {
+        const DevTensor* probe_w = m_.tensor(0, "attention.wq.weight");
+        const int first_moe = m_.geo().topo.moe_blocks.front();
+        const ExpertLayer& probe_el = m_.pack().experts[(size_t) first_moe];
+        fast = probe_w != nullptr && probe_w->type == 8 && probe_el.gu_type != 39 && probe_el.d_type != 39;
+    } else {
+        fast = false;
+    }
+    if (!fast) {
+        // Fallback: sequential per-session windows (foreign sessions, oversized rows, or spec unavailable).
+        for (int i = 0; i < n; ++i) {
+            if (sessions[i] == nullptr) return {model::Status::Error, "nemochonk: null session in decode_batch"};
+            const model::Result r = sessions[i]->decode_window(reqs[i]);
+            if (!r.ok()) return r;
+        }
+        return {};
+    }
+
+    std::string err;
+    core::OnDevice here(m_.device());
+    for (int i = 0; i < n; ++i) {
+        if (!ss[(size_t) i]->accept_position(reqs[i].pos, err)) return {model::Status::Error, "nemochonk: " + err};
+    }
+    if (!forward_multi_batch(ss.data(), reqs, n, err)) return {model::Status::Error, "nemochonk: " + err};
+
+    // Per-session sampling over the leader's spec_logits_ rows (they are contiguous per session).
+    const int n_vocab = (int) m_.geo().n_vocab;
+    int off = 0;
+    for (int i = 0; i < n; ++i) {
+        const model::DecodeRequest& r = reqs[i];
+        const int Ti = r.n_tokens;
+        kernels::SamplerParams p;
+        if (r.sampling != nullptr) p = *r.sampling;
+        else {
+            p.greedy = true;
+            p.temperature = 0.0f;
+        }
+        p.n_drawn = 0;
+        p.drafts = nullptr;
+        p.q_ids = nullptr;
+        p.q_p = nullptr;
+        p.q_n = 0;
+        const bool narrow = kernels::sampler_list_len(p.top_k, n_vocab) <= kernels::kSamplerNarrowMax;
+        if (!p.greedy && p.temperature > 0.0f && !narrow &&
+            !kernels::sampler_wide_reserve(n_vocab, stream_)) {
+            return {model::Status::Error, "nemochonk: out of device memory for the wide sampler"};
+        }
+        float* row_logits = spec_logits_ + (size_t) off * (size_t) n_vocab;
+        const int hlen = (r.history != nullptr && r.history_len > 0) ? r.history_len : 0;
+        if (hlen == 0) {
+            kernels::sample_tokens(row_logits, Ti, n_vocab, nullptr, 0, p, spec_picks_dev_ + off, stream_);
+        } else {
+            if (hlen > history_cap_) return {model::Status::Error, "nemochonk: penalty history exceeds buffer"};
+            for (int row = 0; row < Ti; ++row) {
+                kernels::SamplerParams pr = p;
+                pr.counter += (uint64_t) row;
+                if (cudaMemcpyAsync(history_dev_, r.history + (size_t) row * (size_t) hlen,
+                                    (size_t) hlen * sizeof(int32_t), cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+                    return {model::Status::Error, "nemochonk: batch spec history upload failed"};
+                }
+                kernels::sample_tokens(row_logits + (size_t) row * (size_t) n_vocab, 1, n_vocab,
+                                       history_dev_, hlen, pr, spec_picks_dev_ + off + row, stream_);
+            }
+        }
+        off += Ti;
+    }
+    if (cudaMemcpyAsync(spec_picks_host_, spec_picks_dev_, (size_t) total_t * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost, stream_) != cudaSuccess) {
+        return {model::Status::Error, "nemochonk: batch spec picks copyback failed"};
+    }
+    off = 0;
+    for (int i = 0; i < n; ++i) {
+        const model::DecodeRequest& r = reqs[i];
+        const int Ti = r.n_tokens;
+        if (r.logits != nullptr) {
+            if (cudaMemcpyAsync(r.logits, spec_logits_ + (size_t) (off + Ti - 1) * (size_t) n_vocab,
+                                (size_t) n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_) != cudaSuccess) {
+                return {model::Status::Error, "nemochonk: batch spec logits copyback failed"};
+            }
+        }
+        off += Ti;
+    }
+    if (!finish_cuda("batched multi-session window", err)) return {model::Status::Error, "nemochonk: " + err};
+
+    off = 0;
+    for (int i = 0; i < n; ++i) {
+        const model::DecodeRequest& r = reqs[i];
+        const int Ti = r.n_tokens;
+        NemoSession* s_i = ss[(size_t) i];
+        if (r.row_tokens != nullptr) {
+            for (int t = 0; t < Ti; ++t) r.row_tokens[t] = spec_picks_host_[off + t];
+        }
+        if (r.next_token != nullptr) *r.next_token = spec_picks_host_[off + Ti - 1];
+        s_i->last_win_pos_ = r.pos;
+        s_i->last_win_T_ = Ti;
+        s_i->last_win_kept_ = Ti;
+        for (int t = 0; t < Ti; ++t) s_i->last_win_tokens_[t] = r.tokens[t];
+        off += Ti;
     }
     return {};
 }

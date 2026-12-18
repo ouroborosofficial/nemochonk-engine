@@ -4,7 +4,7 @@ A high-performance local inference engine and asymmetric imatrix quantization to
 
 Designed to run a **95B-parameter hybrid Gated-DeltaNet (GDP) + SparseMQA (DSA) + 512-expert Latent MoE + Native 1-Layer Repeated MTP** model at **full 262,144 context** on a single **16 GB consumer GPU + 64 GB host RAM**, with zero NVMe streaming during decode.
 
-> **Status:** Initial public release (Exp 0–6 complete). Concurrent multi-request batched decode (Exp 7), full held-out quality & long-context needle reports, and multi-architecture (Ampere / Ada / Hopper / Blackwell) CMake unlocking are actively in progress and this README will be updated as each finishes.
+> **Status:** Exp 0–7 complete. Full held-out quality & long-context needle reports, and multi-architecture (Ampere / Ada / Hopper / Blackwell) CMake unlocking are actively in progress and this README will be updated as each finishes.
 
 ---
 
@@ -19,7 +19,8 @@ Measured on an **NVIDIA RTX 5080 (16 GB VRAM, `789.5 GB/s` D2D)** + **AMD Ryzen 
 | **Solo Decode — Non-Spec** (`--spec 0`) | `55.66 tok/s` | **`77.24–77.86 tok/s`** | **`1.40×`** | Hybrid GPU + AVX-512 CCD0 zero-PCIe MoE (`cv=0.27%`) |
 | **Batched Prefill — 1,024 tok** | `~75.8 tok/s` | **`1,712.7 tok/s`** | **`22.6×`** | Chunked (`B<=64`) INT8 Tensor-Core `mmq` + hit-first batched MoE |
 | **Batched Prefill — 4,096 tok** | `~75.8 tok/s` | **`1,274.0 tok/s`** | **`16.8×`** | Exact 32/32 greedy parity vs serial prefill |
-| **Concurrent Decode (`--max-running 2/4`)** | `43.20 agg tok/s` | *In progress (Exp 7)* | — | True batched multi-session `decode_batch` coming next |
+| **Concurrent Decode (`--max-running 2`)** | `43.20 agg tok/s` | **`78.58 agg tok/s`** | **1.82×** | True batched multi-session `decode_batch`: one dense-weight + LM-head read across all rows of all sessions (bitwise-identical to solo, greedy) |
+| **Concurrent Decode (`--max-running 4`)** | `43.20 agg tok/s` | **`86.15 agg tok/s`** | **1.99×** | Same batched path; windows exceeding the 16-row batch cap fall back to per-session windows |
 
 Full experiment-by-experiment A/B history is tracked in [`docs/nemochonk/ledger.jsonl`](docs/nemochonk/ledger.jsonl).
 
@@ -38,7 +39,7 @@ To fit the 95B-A7B model cleanly into 16 GB VRAM + 64 GB RAM with minimal perple
 | **KV & Indexer caches (8 DSA layers, 262K context)** | `--kv q4` (`fp8_ds_mla` / Q4) | — | 100% resident in VRAM (default) |
 | **Total pack size** | — | **`45.72 GB`** | Down from `63.32 GB` lossless `nemochonk.basalt` |
 
-> **Weights — download the prebuilt pack from Hugging Face: [qusaialtair/nemochonk-nano-95b](https://huggingface.co/qusaialtair/nemochonk-nano-95b)** — `nemochonk-q3k2k-q8d.basalt` (45.72 GB). The pack exceeds GitHub's 100 MB file limit and is not stored in git. All quantization, imatrix calibration, popularity profiling, and `.basalt` packing scripts are included under [`tools/nemochonk/`](tools/nemochonk/) so you can also reproduce the exact pack from upstream safetensors.
+> **Weights — download the prebuilt pack from Hugging Face: [ouroborosofficial/nemochonk-nano-95b](https://huggingface.co/ouroborosofficial/nemochonk-nano-95b)** — `nemochonk-q3k2k-q8d.basalt` (45.72 GB). The pack exceeds GitHub's 100 MB file limit and is not stored in git. All quantization, imatrix calibration, popularity profiling, and `.basalt` packing scripts are included under [`tools/nemochonk/`](tools/nemochonk/) so you can also reproduce the exact pack from upstream safetensors.
 
 ### Reproducing the Quantized Pack
 
