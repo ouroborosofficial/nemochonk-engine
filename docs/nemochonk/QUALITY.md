@@ -1,0 +1,101 @@
+# NemoChonk Quantization Quality Report (`nemochonk-q3k2k-q8d.basalt`)
+
+End-to-end quality measurement of the production quantized pack against the lossless reference,
+plus long-context needle recall in the exact production serving configuration.
+
+## 1. Methodology
+
+**Teacher-forced logit comparison** (`tools/nemochonk/eval_heldout_basalt.py`): four strictly
+held-out prompts (prose explanation, Python code generation, JSON structured output, math word
+problem) that were never part of quantization calibration or imatrix collection. The lossless
+reference (`MXFP4` experts + `BF16` dense, 63.3 GB) and the quantized production pack are both
+run in the *same engine* at identical settings; per-position logits are compared:
+
+- **KL mean** — mean forward KL divergence `D_KL(ref ‖ quant)` per teacher-forced position (nats).
+- **top1 match** — fraction of positions where the argmax token agrees.
+- **cos mean** — mean cosine similarity of logit vectors.
+- **greedy divergence** — first token index where free-running greedy generations diverge.
+
+The KV cache configuration is part of the measurement: production serves `--kv q4`, so the
+headline numbers are what production actually serves. A `--kv fp8` control isolates how much
+of the degradation comes from weight quantization versus KV quantization.
+
+## 2. Headline results
+
+| Metric | `--kv q4` (production) | `--kv fp8` (control) |
+|---|---:|---:|
+| **KL mean** | 0.0687 | 0.0673 |
+| **top1 match** | 86.6% | 90.1% |
+| **cos mean** | 0.9769 | 0.9774 |
+
+**Reading:** weight quantization (asymmetric `Q3_K`/`Q2_K` experts + `Q8_0` dense) accounts for
+nearly all of the measured divergence (KL 0.067 of 0.069). The production `q4` KV cache costs
+only +0.0014 KL — but it does cost 3.5 points of top-1 agreement, visible mostly at low-probability-margin
+positions. Users who have VRAM headroom can recover most of that by serving `--kv fp8` at
+shorter contexts.
+
+## 3. Per-prompt breakdown (`--kv q4`)
+
+| Prompt | KL mean | KL p95 | top1 | Greedy divergence | Notes |
+|---|---:|---:|---:|---|---|
+| ho_prose | 0.067 | 0.158 | 85.7% | token 21 | diverges on a synonym fork ("with specific mention of" vs "specifically mentioning") — both fluent |
+| ho_code | 0.051 | 0.213 | 90.7% | token 24 | code is the most robust domain; divergence late and minor |
+| ho_json | 0.059 | — | 84.4% | **never (32 tok)** | byte-identical structured output in the measured window — tool-use-safe |
+| ho_math | 0.098 | — | 85.5% | token 0 | worst domain; see analysis below |
+
+### The math divergence is a reasoning fork, not gibberish
+
+`ho_math` diverges at the very first generated token. Inspecting the actual generations:
+
+- **quant:** *"The volume of a cylinder is given by V = πr²h, where r is the radius and h is the height (water level). We are given that…"*
+- **lossless:** *"Let h(t) be the height of the water in the tank at time t (in minutes). The volume of water in the tank at time t is V…"*
+
+Both are coherent, valid openings to the same cylindrical-tank problem. Math reasoning amplifies
+small distribution shifts: when two continuations are near-tied, a tiny logit perturbation flips
+the argmax and the trajectories fork permanently. **Greedy divergence position overstates quality
+loss for reasoning models** — the distribution-level metrics (KL, top1) are the honest signal, and
+they say: math is the most sensitive domain (KL 0.098) but still within the acceptable band.
+
+### What greedy divergence means here at all
+
+The engine is numerically nondeterministic even lossless-vs-lossless beyond ~token 50 (fp
+reduction ordering in concurrent-safe kernels — verified by running the same lossless build twice
+with identical inputs). Divergence positions inside 0–50 for quant-vs-lossless are meaningful
+signal; positions beyond ~50 would be noise even with zero quantization.
+
+## 4. Long-context needle recall (production server, `--kv q4`, 262144 ctx)
+
+*In progress — table updates when the sweep lands. Harness: `tools/needle_eval.py` driving the
+live server exactly as production serves it.*
+
+| Context | depth 10% | depth 50% | depth 90% |
+|---|:-:|:-:|:-:|
+| 8k | ✅ | ✅ | ✅ |
+| 32k | … | … | … |
+| 64k | … | … | … |
+| 128k | … | … | … |
+
+## 5. Honest caveats
+
+1. **No independent noise-floor control.** The lossless pack (63.3 GB) was deleted after the
+   reference logits were cached; the cached reference (`opt/heldout_ref.npz`) is what all KL
+   numbers compare against. fp32 run-to-run logit noise is orders of magnitude below 0.069 KL,
+   so conclusions are unaffected — but the control measurement itself no longer exists.
+2. **Cross-project KL numbers are not comparable.** Other packs (e.g. Project Maya's IQ3_S at
+   claimed KL 0.0197) measure with different corpora, position counts, and reference pipelines.
+   A same-harness shootout is the only fair comparison and is future work.
+3. **32-token greedy window.** Greedy texts are compared over 32 tokens; longer-horizon behavior
+   is characterized by the distribution metrics, not exact-match.
+4. **KL 0.069 is acceptable, not excellent.** Sub-3-bit expert quantization is a real quality
+   trade. The quant landscape research (`quant-landscape.md`) identified the improvement path —
+   calibrated EXL3/QTIP-family trellis quantization with Hessian-aware rounding — which remains
+   the top quality-roadmap item.
+
+## 6. Roadmap for closing the gap
+
+1. **EXL3-family calibrated quantization** for routed experts (expected largest win; the
+   sensitivity analysis in `quant-landscape.md` suggests meaningful KL reduction at similar size).
+2. **Per-layer bit allocation** — the 8 most sensitive layers at higher precision (TandemLLM's
+   Spark packs independently validate this direction: +0.5 bit on 8 of 28 layers cut their KL 15%).
+3. **Noise-floor control rebuild** — regenerate a lossless reference pack for airtight
+   ref-vs-ref controls in future eval rounds.

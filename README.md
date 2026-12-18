@@ -20,7 +20,7 @@ Measured on an **NVIDIA RTX 5080 (16 GB VRAM, `789.5 GB/s` D2D)** + **AMD Ryzen 
 | **Batched Prefill — 1,024 tok** | `~75.8 tok/s` | **`1,712.7 tok/s`** | **`22.6×`** | Chunked (`B<=64`) INT8 Tensor-Core `mmq` + hit-first batched MoE |
 | **Batched Prefill — 4,096 tok** | `~75.8 tok/s` | **`1,274.0 tok/s`** | **`16.8×`** | Exact 32/32 greedy parity vs serial prefill |
 | **Concurrent Decode (`--max-running 2`)** | `43.20 agg tok/s` | **`78.58 agg tok/s`** | **1.82×** | True batched multi-session `decode_batch`: one dense-weight + LM-head read across all rows of all sessions (bitwise-identical to solo, greedy) |
-| **Concurrent Decode (`--max-running 4`)** | `43.20 agg tok/s` | **`86.15 agg tok/s`** | **1.99×** | Same batched path; windows exceeding the 16-row batch cap fall back to per-session windows |
+| **Concurrent Decode (`--max-running 4`)** | `43.20 agg tok/s` | **`86.15 agg tok/s`** | **1.99×** | Same batched path; batch capacity widened to 32 rows (Exp 7b) so 4-slot groups with full speculative windows batch instead of falling back |
 
 Full experiment-by-experiment A/B history is tracked in [`docs/nemochonk/ledger.jsonl`](docs/nemochonk/ledger.jsonl).
 
@@ -80,22 +80,56 @@ NemoChonk's own CUDA & CPU implementation is designed to be **hardware-adaptive*
 
 ---
 
-## Building & Running
+## Quickstart — zero to chat
 
-### Build (Windows / Linux)
+**Requirements:** NVIDIA GPU (see note), CUDA 13.0+ toolkit, cmake, Python 3.10+, ~46 GB disk for
+the pack, and enough combined VRAM+RAM for the model — the reference configuration is a 16 GB GPU
+with 64 GB system RAM; smaller RAM works down to ~48 GB combined because experts yield to the OS
+under pressure.
 
 ```bash
+# 1. Download the quantized pack (45.72 GB)
+huggingface-cli download ouroborosofficial/nemochonk-nano-95b nemochonk-q3k2k-q8d.basalt
+
+# 2. Build the engine (Windows / Linux)
 cmake --preset release -DBASALT_MODELS=nemochonk
 cmake --build --preset release --target basalt
+
+# 3. The HTTP wrapper needs one python package
+pip install regex
+
+# 4. Serve — OpenAI- and Anthropic-compatible API on 127.0.0.1:8080
+./bin/basalt serve /path/to/nemochonk-q3k2k-q8d.basalt
 ```
 
-*(Note: until the multi-arch CMake PR lands, pass `-DCMAKE_CUDA_ARCHITECTURES=120` on discrete Blackwell GPUs or `121` on GB10/Arm64.)*
-
-### Run Resident Server (`--serve`)
+*(Note: until the multi-arch CMake unlock lands, builds target Blackwell — pass
+`-DCMAKE_CUDA_ARCHITECTURES=120` on discrete Blackwell GPUs or `121` on GB10/Arm64.)*
 
 ```bash
-./bin/basalt --model /path/to/nemochonk-q3k2k-q8d.basalt --serve
+# 5. Chat
+curl http://127.0.0.1:8080/v1/chat/completions   -H "Content-Type: application/json"   -d '{"model":"nemochonk-q3k2k-q8d","messages":[{"role":"user","content":"hello"}],"max_tokens":128}'
 ```
+
+`basalt serve` spawns the Python API wrapper (`serve/`) over the engine child process — OpenAI
+`/v1/chat/completions`, `/v1/completions`, `/v1/models`, plus Anthropic `/v1/messages`. For a
+multi-model or tuned deployment use a config file instead:
+
+```json
+{
+  "version": 2,
+  "models": [
+    { "model": "/path/to/nemochonk-q3k2k-q8d.basalt", "alias": "nemochonk",
+      "kv": "q4", "max-context": 262144, "max-running": 4 }
+  ],
+  "server": { "port": 8080 }
+}
+```
+
+```bash
+./bin/basalt serve --config basalt_config.json
+```
+
+### Engine tuning flags
 
 Defaults automatically enable `--kv q4`, `262144` context, zero-NVMe VRAM+RAM expert tiering, hybrid CPU+GPU MoE, and `--spec 8` native MTP speculative decoding. Useful flags & environment overrides:
 - `--spec 0|4|6|8` — disable or tune MTP speculative window length (default `8`)
