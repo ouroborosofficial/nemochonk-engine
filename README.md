@@ -38,7 +38,7 @@ To fit the 95B-A7B model cleanly into 16 GB VRAM + 64 GB RAM with minimal perple
 | **KV & Indexer caches (8 DSA layers, 262K context)** | `--kv q4` (`fp8_ds_mla` / Q4) | — | 100% resident in VRAM (default) |
 | **Total pack size** | — | **`45.72 GB`** | Down from `63.32 GB` lossless `nemochonk.basalt` |
 
-> **Weights hosting note:** The `45.72 GB` `.basalt` pack exceeds GitHub's 100 MB file limit and is not stored in git. All quantization, imatrix calibration, popularity profiling, and `.basalt` packing scripts are included under [`tools/nemochonk/`](tools/nemochonk/) so you can reproduce the exact pack from upstream safetensors (or download prebuilt packs once published to Hugging Face).
+> **Weights — download the prebuilt pack from Hugging Face: [qusaialtair/nemochonk-nano-95b](https://huggingface.co/qusaialtair/nemochonk-nano-95b)** — `nemochonk-q3k2k-q8d.basalt` (45.72 GB). The pack exceeds GitHub's 100 MB file limit and is not stored in git. All quantization, imatrix calibration, popularity profiling, and `.basalt` packing scripts are included under [`tools/nemochonk/`](tools/nemochonk/) so you can also reproduce the exact pack from upstream safetensors.
 
 ### Reproducing the Quantized Pack
 
