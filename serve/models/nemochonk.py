@@ -202,6 +202,9 @@ class NemoChonk(Dialect):
     def template(self, source: str):
         return NemoChonkTemplate()
 
+    def literal_tags(self, controls):
+        return frontend.literal_tags(controls)
+
     def parser(self, thinking: bool, tools: list[dict] | None, stream_tools: bool = True):
         return NemoChonkParser(thinking, tools, stream_tools)
 

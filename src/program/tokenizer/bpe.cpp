@@ -424,7 +424,8 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
     std::string l, r;
     uint32_t rank = 0;
     const char* mp = merges_txt.data();
-    const char* const mend = mp + merges_txt.size();
+    const char* mend = mp + merges_txt.size();
+    while (mend > mp && (mend[-1] == '\0' || mend[-1] == '\n' || mend[-1] == '\r' || mend[-1] == ' ')) --mend;
     for (; mp < mend; ++rank) {
         const char* const line_start = mp;
         const char* sp_ptr = nullptr;
