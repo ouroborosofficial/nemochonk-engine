@@ -65,6 +65,7 @@ private:
     bool prefill_batch_chunk(const int32_t* tokens, int64_t pos0, int B, std::string& err);
     bool ensure_spec_workspace(std::string& err);
     bool verify_batch_window(const int32_t* tokens, int64_t pos0, int T, std::string& err);
+    bool forward_multi_batch(NemoSession* const* sess, const model::DecodeRequest* reqs, int n_sess, std::string& err);
     bool rollback_kept(int keep, std::string& err);
     bool mtp_forward_batch(const int32_t* tokens, const uint16_t* prev_h_bf16, int64_t pos0, int B,
                            bool need_logits, int32_t* out_id, float* out_prob, std::string& err);
@@ -271,6 +272,7 @@ private:
 
     // ---- Speculative decoding (T=2..8 batched verify + GDP rollback + native 1-layer repeated MTP) ----
     static constexpr int kMaxSpecWindow = 8;
+    static constexpr int kMaxBatchTokens = 16;
     static constexpr int kSpecH2DRing = 64;
     int spec_cpu_ring_ = 0;
     bool spec_ws_ready_ = false;

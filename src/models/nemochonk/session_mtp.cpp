@@ -70,6 +70,7 @@ bool NemoSession::ensure_spec_workspace(std::string& err) {
     const Geometry& g = m_.geo();
     const size_t n_gdp = g.topo.gdp_blocks.size();
     const int W = kMaxSpecWindow;
+    const int B = kMaxBatchTokens;
     auto alloc_dev = [&](void** p, size_t bytes, const char* what) -> bool {
         if (cudaMalloc(p, bytes) != cudaSuccess) {
             err = std::string("out of VRAM for ") + what;
@@ -84,15 +85,15 @@ bool NemoSession::ensure_spec_workspace(std::string& err) {
     if (!alloc_dev((void**) &spec_gdp_qkv_save_, n_gdp * (size_t) W * 16896ull * 2, "spec GDP qkv save")) return false;
     if (!alloc_dev((void**) &spec_gdp_decay_save_, n_gdp * (size_t) W * 24ull * 2, "spec GDP decay save")) return false;
     if (!alloc_dev((void**) &spec_gdp_beta_save_, n_gdp * (size_t) W * 72ull * 2, "spec GDP beta save")) return false;
-    if (!alloc_dev((void**) &spec_logits_, (size_t) W * (size_t) g.n_vocab * sizeof(float), "spec logits")) return false;
-    if (!alloc_dev((void**) &spec_x_final_, (size_t) W * (size_t) g.n_embd * 2, "spec x_final")) return false;
-    if (!alloc_dev((void**) &spec_x_final_q8_, (size_t) W * (size_t) (g.n_embd / 32) * 36, "spec x_final_q8")) return false;
-    if (!alloc_dev((void**) &spec_cpu_sum_dev_, (size_t) W * (size_t) g.n_latent * sizeof(float), "spec cpu sum")) return false;
-    if (!alloc_dev((void**) &spec_picks_dev_, (size_t) W * sizeof(int32_t), "spec picks")) return false;
+    if (!alloc_dev((void**) &spec_logits_, (size_t) B * (size_t) g.n_vocab * sizeof(float), "spec logits")) return false;
+    if (!alloc_dev((void**) &spec_x_final_, (size_t) B * (size_t) g.n_embd * 2, "spec x_final")) return false;
+    if (!alloc_dev((void**) &spec_x_final_q8_, (size_t) B * (size_t) (g.n_embd / 32) * 36, "spec x_final_q8")) return false;
+    if (!alloc_dev((void**) &spec_cpu_sum_dev_, (size_t) B * (size_t) g.n_latent * sizeof(float), "spec cpu sum")) return false;
+    if (!alloc_dev((void**) &spec_picks_dev_, (size_t) B * sizeof(int32_t), "spec picks")) return false;
 
-    if (cudaHostAlloc((void**) &spec_latents_host_, (size_t) W * (size_t) g.n_latent * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc((void**) &spec_cpu_sum_host_, (size_t) kSpecH2DRing * (size_t) W * (size_t) g.n_latent * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc((void**) &spec_picks_host_, (size_t) W * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+    if (cudaHostAlloc((void**) &spec_latents_host_, (size_t) B * (size_t) g.n_latent * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &spec_cpu_sum_host_, (size_t) kSpecH2DRing * (size_t) B * (size_t) g.n_latent * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &spec_picks_host_, (size_t) B * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
         err = "out of pinned host memory for spec staging";
         return false;
     }
@@ -126,7 +127,41 @@ bool NemoSession::verify_batch_window(const int32_t* tokens, int64_t pos0, int T
         err = "verify_batch_window: T out of range";
         return false;
     }
+    model::DecodeRequest req{};
+    req.tokens = tokens;
+    req.n_tokens = T;
+    req.pos = pos0;
+    NemoSession* self = this;
+    return forward_multi_batch(&self, &req, 1, err);
+}
+
+bool NemoSession::forward_multi_batch(NemoSession* const* sess, const model::DecodeRequest* reqs,
+                                      int n_sess, std::string& err) {
+    if (sess == nullptr || reqs == nullptr || n_sess < 1 || n_sess > kMaxBatchTokens) {
+        err = "forward_multi_batch: invalid session count";
+        return false;
+    }
+    int off[kMaxBatchTokens]{};
+    int T = 0;
+    for (int s = 0; s < n_sess; ++s) {
+        if (sess[s] == nullptr || reqs[s].tokens == nullptr || reqs[s].n_tokens < 1 ||
+            reqs[s].n_tokens > kMaxSpecWindow) {
+            err = "forward_multi_batch: malformed request";
+            return false;
+        }
+        off[s] = T;
+        T += reqs[s].n_tokens;
+    }
+    if (T < 2 || T > kMaxBatchTokens) {
+        err = "forward_multi_batch: total tokens out of range";
+        return false;
+    }
     if (!ensure_spec_workspace(err)) return false;
+    for (int s = 1; s < n_sess; ++s) {
+        if (reqs[s].n_tokens > 1 || m_.mtp_ready()) {
+            if (!sess[s]->ensure_spec_workspace(err)) return false;
+        }
+    }
 
     const Geometry& g = m_.geo();
     const int H = g.n_embd;
@@ -137,26 +172,46 @@ bool NemoSession::verify_batch_window(const int32_t* tokens, int64_t pos0, int T
         return false;
     }
 
-    // 1. Snapshot GDP state + conv state before speculative verify for exact rollback if keep < T.
-    if (cudaMemcpyAsync(spec_gdp_state_bak_, gdp_state_, n_gdp * kGdpStateBytes, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess ||
-        cudaMemcpyAsync(spec_gdp_conv_bak_, gdp_conv_state_, n_gdp * kGdpConvBytes, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess) {
-        err = "spec GDP state backup failed";
-        return false;
+    // 0. Chain peer sessions' streams onto leader stream_ so their KV/GDP state writes are visible.
+    for (int s = 1; s < n_sess; ++s) {
+        if (cudaEventRecord(sess[s]->router_done_event_, sess[s]->stream_) != cudaSuccess ||
+            cudaStreamWaitEvent(stream_, sess[s]->router_done_event_, 0) != cudaSuccess) {
+            err = "multi-batch stream sync in failed";
+            return false;
+        }
     }
 
-    // 2. Read T embedding rows -> H2D -> replicate to 3 wide-residual streams.
+    // 1. Snapshot GDP state + conv state for any session verifying T_s > 1 (for exact rollback if keep < T_s).
+    for (int s = 0; s < n_sess; ++s) {
+        if (reqs[s].n_tokens > 1) {
+            if (cudaMemcpyAsync(sess[s]->spec_gdp_state_bak_, sess[s]->gdp_state_, n_gdp * kGdpStateBytes,
+                                cudaMemcpyDeviceToDevice, stream_) != cudaSuccess ||
+                cudaMemcpyAsync(sess[s]->spec_gdp_conv_bak_, sess[s]->gdp_conv_state_, n_gdp * kGdpConvBytes,
+                                cudaMemcpyDeviceToDevice, stream_) != cudaSuccess) {
+                err = "spec GDP state backup failed";
+                return false;
+            }
+        }
+    }
+
+    // 2. Read all T embedding rows across all sessions -> H2D -> replicate to 3 wide-residual streams.
     const uint64_t row_bytes = (uint64_t) H * 2;
     const int embd_slot = (pf_embd_ring_++) & (kPfEmbdRing - 1);
     uint16_t* embd_host = pf_embd_host_ + (size_t) embd_slot * (size_t) pf_max_b_ * H;
-    for (int t = 0; t < T; ++t) {
-        if (tokens[t] < 0 || (uint64_t) tokens[t] >= g.n_vocab) {
-            err = "token id out of range";
-            return false;
-        }
-        if (!platform::pread_all(m_.embd_fd(), embd_host + (size_t) t * H, (size_t) row_bytes,
-                                 embd->offset + (uint64_t) tokens[t] * row_bytes)) {
-            err = "cannot read embedding row";
-            return false;
+    int row_idx = 0;
+    for (int s = 0; s < n_sess; ++s) {
+        for (int t = 0; t < reqs[s].n_tokens; ++t) {
+            const int32_t tok = reqs[s].tokens[t];
+            if (tok < 0 || (uint64_t) tok >= g.n_vocab) {
+                err = "token id out of range";
+                return false;
+            }
+            if (!platform::pread_all(m_.embd_fd(), embd_host + (size_t) row_idx * H, (size_t) row_bytes,
+                                     embd->offset + (uint64_t) tok * row_bytes)) {
+                err = "cannot read embedding row";
+                return false;
+            }
+            ++row_idx;
         }
     }
     if (cudaMemcpyAsync(pf_embd_, embd_host, (size_t) T * row_bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
@@ -268,7 +323,10 @@ bool NemoSession::verify_batch_window(const int32_t* tokens, int64_t pos0, int T
 
             nk::q8_0_gemm_multi3_bf16_batch(wq->ptr, 4096, wk->ptr, 256, wv->ptr, 256,
                                             pf_x_q8_, q_main, k_main, v_main, T, 3072, stream_);
-            const bool need_indexer = (pos0 + T > kDsaTopK);
+            bool need_indexer = false;
+            for (int s = 0; s < n_sess; ++s) {
+                if (reqs[s].pos + reqs[s].n_tokens > kDsaTopK) { need_indexer = true; break; }
+            }
             if (need_indexer) {
                 nk::layernorm_biased_batch(pf_x_mix_, (const uint16_t*) qin_w->ptr, (const uint16_t*) qin_b->ptr,
                                            nullptr, pf_x_q8_, T, 3072, g.idx_norm_eps, stream_);
@@ -277,49 +335,57 @@ bool NemoSession::verify_batch_window(const int32_t* tokens, int64_t pos0, int T
             }
             nk::bf16_gemm_batch((const uint16_t*) idx_wk->ptr, pf_x_mix_, nullptr, ki_buf, T, 128, 3072, 0, stream_);
 
-            uint8_t* layer_idx = indexer_cache_ + (size_t) ord * (size_t) n_pages_ * kDsaIndexPageBytes;
-            uint8_t* layer_kv = kv_cache_ + (size_t) ord * (size_t) ctx_ * kv_rb;
-            nk::dsa_prefill_prep_batch(k_main, v_main, pf_dsa_qi_, ki_buf, wp_buf,
-                                       (const uint16_t*) kn_w->ptr, (const uint16_t*) kn_b->ptr,
-                                       layer_idx, layer_kv, kv_rb, kv_q4,
-                                       pf_dsa_q8_, pf_dsa_wfold_, pf_end_lengths_, pf_tok_to_req_,
-                                       pos0, T, stream_);
+            for (int s = 0; s < n_sess; ++s) {
+                NemoSession* ss = sess[s];
+                const int o = off[s];
+                const int Ti = reqs[s].n_tokens;
+                const int64_t pos_s = reqs[s].pos;
+                uint8_t* layer_idx = ss->indexer_cache_ + (size_t) ord * (size_t) ss->n_pages_ * kDsaIndexPageBytes;
+                uint8_t* layer_kv = ss->kv_cache_ + (size_t) ord * (size_t) ss->ctx_ * kv_rb;
+                nk::dsa_prefill_prep_batch(k_main + (size_t) o * 256, v_main + (size_t) o * 256,
+                                           pf_dsa_qi_ + (size_t) o * 512, ki_buf + (size_t) o * 128,
+                                           wp_buf + (size_t) o * 4,
+                                           (const uint16_t*) kn_w->ptr, (const uint16_t*) kn_b->ptr,
+                                           layer_idx, layer_kv, kv_rb, kv_q4,
+                                           pf_dsa_q8_, pf_dsa_wfold_, pf_end_lengths_, pf_tok_to_req_,
+                                           pos_s, Ti, stream_);
 
-            const int64_t end_len = pos0 + T;
-            const int cur_stride = (int) ((end_len + 3) & ~3ll);
-            const int attn_splits = end_len <= 128 ? 1 : (end_len <= 512 ? 4 : (end_len <= 1536 ? 8 : 16));
-            DsaDecodeParams p{};
-            p.q8 = pf_dsa_q8_;
-            p.wfold = pf_dsa_wfold_;
-            p.indexer_cache = layer_idx;
-            p.indexer_block_table = block_table_;
-            p.idx_block_table_stride = n_pages_;
-            p.q_bf16 = q_main;
-            p.kv_cache = layer_kv;
-            p.kv_block_table = block_table_;
-            p.kv_block_table_stride = n_pages_;
-            p.kv_page_tokens = kDsaIndexPageTokens;
-            p.kv_block_stride_rows = kDsaIndexPageTokens;
-            p.kv_row_count = (int) ctx_;
-            p.end_lengths = pf_end_lengths_;
-            p.token_to_request = pf_tok_to_req_;
-            p.n_rows = T;
-            p.max_seq_len = (int) end_len;
-            p.score_stride = cur_stride;
-            p.topk_positions = pf_dsa_topk_;
-            p.flat_indices = pf_dsa_flat_;
-            p.valid_counts = pf_dsa_valid_;
-            p.attn_out_bf16 = pf_dsa_attn_;
-            p.lse = pf_dsa_lse_;
-            p.max_logits = pf_dsa_max_logit_;
-            p.workspace = pf_dsa_work_;
-            p.workspace_bytes = pf_dsa_work_bytes_;
-            p.attention_splits = attn_splits;
-            p.use_multi_select = (end_len >= 16384);
-            p.kv_q4 = kv_q4;
-            if (cudaError_t e = dsa_decode(p, stream_); e != cudaSuccess) {
-                err = std::string("spec DSA decode failed: ") + cudaGetErrorString(e);
-                return false;
+                const int64_t end_len = pos_s + Ti;
+                const int cur_stride = (int) ((end_len + 3) & ~3ll);
+                const int attn_splits = end_len <= 128 ? 1 : (end_len <= 512 ? 4 : (end_len <= 1536 ? 8 : 16));
+                DsaDecodeParams p{};
+                p.q8 = pf_dsa_q8_;
+                p.wfold = pf_dsa_wfold_;
+                p.indexer_cache = layer_idx;
+                p.indexer_block_table = ss->block_table_;
+                p.idx_block_table_stride = ss->n_pages_;
+                p.q_bf16 = q_main + (size_t) o * 4096;
+                p.kv_cache = layer_kv;
+                p.kv_block_table = ss->block_table_;
+                p.kv_block_table_stride = ss->n_pages_;
+                p.kv_page_tokens = kDsaIndexPageTokens;
+                p.kv_block_stride_rows = kDsaIndexPageTokens;
+                p.kv_row_count = (int) ss->ctx_;
+                p.end_lengths = pf_end_lengths_;
+                p.token_to_request = pf_tok_to_req_;
+                p.n_rows = Ti;
+                p.max_seq_len = (int) end_len;
+                p.score_stride = cur_stride;
+                p.topk_positions = pf_dsa_topk_;
+                p.flat_indices = pf_dsa_flat_;
+                p.valid_counts = pf_dsa_valid_;
+                p.attn_out_bf16 = pf_dsa_attn_ + (size_t) o * 4096;
+                p.lse = pf_dsa_lse_;
+                p.max_logits = pf_dsa_max_logit_;
+                p.workspace = pf_dsa_work_;
+                p.workspace_bytes = pf_dsa_work_bytes_;
+                p.attention_splits = attn_splits;
+                p.use_multi_select = (end_len >= 16384);
+                p.kv_q4 = kv_q4;
+                if (cudaError_t e = dsa_decode(p, stream_); e != cudaSuccess) {
+                    err = std::string("spec/batch DSA decode failed: ") + cudaGetErrorString(e);
+                    return false;
+                }
             }
             nk::bf16_to_q8_1(pf_dsa_attn_, pf_x_q8_, T * 4096, stream_);
             nk::q8_0_gemm_batch(wo->ptr, pf_x_q8_, nullptr, pf_y_attn_, T, 3072, 4096, 0, stream_);
@@ -335,21 +401,45 @@ bool NemoSession::verify_batch_window(const int32_t* tokens, int64_t pos0, int T
             const DevTensor* onorm = weight_at(m_, b, "attention.o_norm.weight", 1536, 0, err);
             if (!wq || !wk || !wv || !wgate || !wdecay || !wbeta || !wo || !onorm) return false;
 
-            // Write directly into per-layer save slots so rollback_kept(keep) replays with zero copy.
-            uint16_t* qkv_s = spec_gdp_qkv_save_ + (size_t) ord * (size_t) kMaxSpecWindow * 16896ull;
-            uint16_t* dec_s = spec_gdp_decay_save_ + (size_t) ord * (size_t) kMaxSpecWindow * 24ull;
-            uint16_t* bet_s = spec_gdp_beta_save_ + (size_t) ord * (size_t) kMaxSpecWindow * 72ull;
+            uint16_t* qkv_buf = (n_sess == 1 && reqs[0].n_tokens > 1)
+                                    ? (spec_gdp_qkv_save_ + (size_t) ord * (size_t) kMaxSpecWindow * 16896ull)
+                                    : pf_gdp_qkv_;
+            uint16_t* dec_buf = (n_sess == 1 && reqs[0].n_tokens > 1)
+                                    ? (spec_gdp_decay_save_ + (size_t) ord * (size_t) kMaxSpecWindow * 24ull)
+                                    : pf_gdp_decay_;
+            uint16_t* bet_buf = (n_sess == 1 && reqs[0].n_tokens > 1)
+                                    ? (spec_gdp_beta_save_ + (size_t) ord * (size_t) kMaxSpecWindow * 72ull)
+                                    : pf_gdp_beta_;
 
             nk::q8_0_gemm_multi4_bf16_batch(wq->ptr, 3072, wk->ptr, 9216, wv->ptr, 4608, wgate->ptr, 1536,
-                                            pf_x_q8_, qkv_s, pf_gdp_gate_, T, 3072, stream_);
-            nk::bf16_gemm_batch((const uint16_t*) wdecay->ptr, pf_x_mix_, nullptr, dec_s, T, 24, 3072, 0, stream_);
-            nk::bf16_gemm_batch((const uint16_t*) wbeta->ptr, pf_x_mix_, nullptr, bet_s, T, 72, 3072, 0, stream_);
+                                            pf_x_q8_, qkv_buf, pf_gdp_gate_, T, 3072, stream_);
+            nk::bf16_gemm_batch((const uint16_t*) wdecay->ptr, pf_x_mix_, nullptr, dec_buf, T, 24, 3072, 0, stream_);
+            nk::bf16_gemm_batch((const uint16_t*) wbeta->ptr, pf_x_mix_, nullptr, bet_buf, T, 72, 3072, 0, stream_);
 
-            float* state = gdp_state_ + (size_t) ord * (24ull * 64 * 128);
-            uint16_t* conv_state = gdp_conv_state_ + (size_t) ord * (16896ull * 3);
-            gdp_lane::launch_gdp_prefill_fused(qkv_s, dec_s, bet_s, m_.gdp_a_log(ord), m_.gdp_dt_bias(ord),
-                                               (const uint16_t*) m_.gdp_conv_weights(ord),
-                                               conv_state, state, pf_gdp_rec_, T, stream_);
+            for (int s = 0; s < n_sess; ++s) {
+                NemoSession* ss = sess[s];
+                const int o = off[s];
+                const int Ti = reqs[s].n_tokens;
+                uint16_t* qkv_s = qkv_buf + (size_t) o * 16896ull;
+                uint16_t* dec_s = dec_buf + (size_t) o * 24ull;
+                uint16_t* bet_s = bet_buf + (size_t) o * 72ull;
+                if (n_sess > 1 && Ti > 1) {
+                    uint16_t* dq = ss->spec_gdp_qkv_save_ + (size_t) ord * (size_t) kMaxSpecWindow * 16896ull;
+                    uint16_t* dd = ss->spec_gdp_decay_save_ + (size_t) ord * (size_t) kMaxSpecWindow * 24ull;
+                    uint16_t* db = ss->spec_gdp_beta_save_ + (size_t) ord * (size_t) kMaxSpecWindow * 72ull;
+                    if (cudaMemcpyAsync(dq, qkv_s, (size_t) Ti * 16896ull * 2, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess ||
+                        cudaMemcpyAsync(dd, dec_s, (size_t) Ti * 24ull * 2, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess ||
+                        cudaMemcpyAsync(db, bet_s, (size_t) Ti * 72ull * 2, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess) {
+                        err = "multi-batch GDP rollback save failed";
+                        return false;
+                    }
+                }
+                float* state = ss->gdp_state_ + (size_t) ord * (24ull * 64 * 128);
+                uint16_t* conv_state = ss->gdp_conv_state_ + (size_t) ord * (16896ull * 3);
+                gdp_lane::launch_gdp_prefill_fused(qkv_s, dec_s, bet_s, m_.gdp_a_log(ord), m_.gdp_dt_bias(ord),
+                                                   (const uint16_t*) m_.gdp_conv_weights(ord),
+                                                   conv_state, state, pf_gdp_rec_ + (size_t) o * 1536ull, Ti, stream_);
+            }
             gdp_lane::launch_gdp_output_norm_batch(pf_gdp_rec_, pf_gdp_gate_, (const uint16_t*) onorm->ptr,
                                                    pf_gdp_normed_, T, stream_);
             nk::bf16_to_q8_1(pf_gdp_normed_, pf_x_q8_, T * 1536, stream_);
@@ -442,32 +532,43 @@ bool NemoSession::verify_batch_window(const int32_t* tokens, int64_t pos0, int T
 
         auto run_gpu_grouped = [&](const int* idx_list, const ExpertStream::Ref* refs, int n_items) -> bool {
             if (n_items <= 0) return true;
-            basalt::kernels::Relu2ExpertGroupBatch gb{};
-            int gp = 0;
-            bool fits = (n_items <= basalt::kernels::Relu2ExpertGroupBatch::kMaxExperts);
-            if (fits) {
-                for (int gi = 0; gi < n_items; ++gi) {
-                    const int oi = idx_list[gi];
+            // Chunk into <=80 experts & <=80 pairs per grouped launch (1 launch for T<=8, 1-2 for T<=16).
+            int pos_gi = 0;
+            bool grouped_ok = true;
+            while (pos_gi < n_items) {
+                basalt::kernels::Relu2ExpertGroupBatch gb{};
+                int gp = 0;
+                const int start_gi = pos_gi;
+                while (pos_gi < n_items && gb.n_experts < basalt::kernels::Relu2ExpertGroupBatch::kMaxExperts) {
+                    const int oi = idx_list[pos_gi];
                     const int e = uniq_experts[(size_t) oi];
                     const int m = exp_cnt[(size_t) e];
-                    const int off = exp_off[(size_t) e];
-                    if (gp + m > basalt::kernels::Relu2ExpertGroupBatch::kMaxPairs) { fits = false; break; }
-                    const uint8_t* blob = expert_stream->device_blob(refs[gi], stream_, err);
+                    const int off_e = exp_off[(size_t) e];
+                    if (m > basalt::kernels::Relu2ExpertGroupBatch::kMaxPairs) { grouped_ok = false; break; }
+                    if (gp + m > basalt::kernels::Relu2ExpertGroupBatch::kMaxPairs) break;
+                    const uint8_t* blob = expert_stream->device_blob(refs[pos_gi], stream_, err);
                     if (blob == nullptr) return false;
-                    gb.ptr[gi] = blob;
-                    gb.start[gi] = (uint8_t) gp;
+                    const int ei = gb.n_experts++;
+                    gb.ptr[ei] = blob;
+                    gb.start[ei] = (uint8_t) gp;
                     for (int u = 0; u < m; ++u) {
-                        gb.tok[gp] = (uint8_t) etok_host[off + u];
-                        gb.weight[gp] = ew_host[off + u];
+                        gb.tok[gp] = (uint8_t) etok_host[off_e + u];
+                        gb.weight[gp] = ew_host[off_e + u];
                         ++gp;
                     }
+                    ++pos_gi;
                 }
-                gb.start[n_items] = (uint8_t) gp;
-                gb.n_experts = n_items;
+                if (!grouped_ok || gb.n_experts == 0) { grouped_ok = false; break; }
+                gb.start[gb.n_experts] = (uint8_t) gp;
+                if (!basalt::kernels::iq_moe_relu2_grouped(el.gu_type, el.d_type, gb, pf_latent_q8_,
+                                                           pf_e_h_q8_, pf_expert_sum_,
+                                                           g.n_latent, g.n_ff_exp, g.activation_clamp, stream_)) {
+                    if (start_gi == 0) { grouped_ok = false; break; }
+                    err = "grouped GPU MoE chunk failed";
+                    return false;
+                }
             }
-            if (fits && basalt::kernels::iq_moe_relu2_grouped(el.gu_type, el.d_type, gb, pf_latent_q8_,
-                                                              pf_e_h_q8_, pf_expert_sum_,
-                                                              g.n_latent, g.n_ff_exp, g.activation_clamp, stream_)) {
+            if (grouped_ok) {
                 for (int gi = 0; gi < n_items; ++gi) {
                     if (!expert_stream->note_use(refs[gi], stream_, err)) return false;
                 }
@@ -497,7 +598,8 @@ bool NemoSession::verify_batch_window(const int32_t* tokens, int64_t pos0, int T
             return true;
         };
 
-        if (use_hybrid_cpu && n_uniq <= 80 && NemoCpuMoePool::supports(el.gu_type, el.d_type)) {
+        if (use_hybrid_cpu && n_uniq <= ExpertStream::HybridPlan::kMaxReq &&
+            NemoCpuMoePool::supports(el.gu_type, el.d_type)) {
             static const bool kBgPromote = []() {
                 const char* v = std::getenv("BASALT_HYBRID_PROMOTE");
                 return !(v != nullptr && v[0] == '0' && v[1] == '\0');
@@ -523,7 +625,7 @@ bool NemoSession::verify_batch_window(const int32_t* tokens, int64_t pos0, int T
             (void) cudaStreamQuery(stream_);   // kick WDDM before CPU work!
 
             // Build batched CPU jobs for all cold RAM misses and evaluate on CCD0 AVX-512!
-            CpuBatchExpertJob cjobs[80];
+            CpuBatchExpertJob cjobs[ExpertStream::HybridPlan::kMaxReq];
             int n_cjobs = 0;
             for (int ci = 0; ci < hl.n_cpu; ++ci) {
                 const uint8_t* host_blob = hl.cpu_blobs[ci];
@@ -531,14 +633,14 @@ bool NemoSession::verify_batch_window(const int32_t* tokens, int64_t pos0, int T
                 const int oi = hl.cpu_idx[ci];
                 const int e = uniq_experts[(size_t) oi];
                 const int m = exp_cnt[(size_t) e];
-                const int off = exp_off[(size_t) e];
-                if (n_cjobs < 80 && m <= CpuBatchExpertJob::kMaxTok) {
+                const int off_e = exp_off[(size_t) e];
+                if (n_cjobs < ExpertStream::HybridPlan::kMaxReq && m <= CpuBatchExpertJob::kMaxTok) {
                     CpuBatchExpertJob& cj = cjobs[n_cjobs++];
                     cj.blob = host_blob;
                     cj.n_tok = m;
                     for (int u = 0; u < m; ++u) {
-                        cj.tok_idx[u] = etok_host[off + u];
-                        cj.weight[u] = ew_host[off + u];
+                        cj.tok_idx[u] = etok_host[off_e + u];
+                        cj.weight[u] = ew_host[off_e + u];
                     }
                 }
             }
@@ -547,7 +649,7 @@ bool NemoSession::verify_batch_window(const int32_t* tokens, int64_t pos0, int T
                 prof_ngpu += hl.n_gpu;
                 prof_ncpu += n_cjobs;
                 const int cpu_slot = (spec_cpu_ring_++) & (kSpecH2DRing - 1);
-                float* cpu_sum_slot = spec_cpu_sum_host_ + (size_t) cpu_slot * (size_t) kMaxSpecWindow * g.n_latent;
+                float* cpu_sum_slot = spec_cpu_sum_host_ + (size_t) cpu_slot * (size_t) kMaxBatchTokens * g.n_latent;
                 if (!cpu_pool->run_batch(el.gu_type, el.d_type, cjobs, n_cjobs,
                                          spec_latents_host_, cpu_sum_slot,
                                          T, g.n_latent, g.n_ff_exp, g.activation_clamp)) {
@@ -640,11 +742,38 @@ bool NemoSession::verify_batch_window(const int32_t* tokens, int64_t pos0, int T
                         spec_x_final_, spec_x_final_q8_, T, H, g.rms_eps, stream_);
     nk::q8_0_gemm_batch(out_w->ptr, spec_x_final_q8_, spec_logits_, nullptr, T, (int) g.n_vocab, H, 0, stream_);
 
-    // Copy last row's streams into streams_ (decode_kept will replace with pf_streams_[keep - 1] if keep < T).
-    if (cudaMemcpyAsync(streams_, pf_streams_ + (size_t) (T - 1) * kStreams * H,
-                        (size_t) kStreams * H * 2, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess) {
-        err = "spec streams copyback failed";
-        return false;
+    // Copy each session's final streams (and MTP x_final / spec_logits slices for peers) back.
+    for (int s = 0; s < n_sess; ++s) {
+        NemoSession* ss = sess[s];
+        const int o = off[s];
+        const int Ti = reqs[s].n_tokens;
+        if (cudaMemcpyAsync(ss->streams_, pf_streams_ + (size_t) (o + Ti - 1) * kStreams * H,
+                            (size_t) kStreams * H * 2, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess) {
+            err = "multi-batch streams copyback failed";
+            return false;
+        }
+        if (s > 0 && m_.mtp_ready() && ss->spec_x_final_ != nullptr) {
+            if (cudaMemcpyAsync(ss->spec_x_final_, spec_x_final_ + (size_t) o * H,
+                                (size_t) Ti * H * 2, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess) {
+                err = "multi-batch x_final copyback failed";
+                return false;
+            }
+        }
+        if (s > 0 && Ti > 1 && ss->spec_logits_ != nullptr) {
+            if (cudaMemcpyAsync(ss->spec_logits_, spec_logits_ + (size_t) o * (size_t) g.n_vocab,
+                                (size_t) Ti * (size_t) g.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, stream_) != cudaSuccess) {
+                err = "multi-batch logits copyback failed";
+                return false;
+            }
+        }
+        ss->pos_ = reqs[s].pos + Ti;
+    }
+    for (int s = 1; s < n_sess; ++s) {
+        if (cudaEventRecord(sess[s]->router_done_event_, stream_) != cudaSuccess ||
+            cudaStreamWaitEvent(sess[s]->stream_, sess[s]->router_done_event_, 0) != cudaSuccess) {
+            err = "multi-batch stream sync out failed";
+            return false;
+        }
     }
     if (kProf) {
         const auto t_tl0 = Clk::now();
@@ -652,10 +781,9 @@ bool NemoSession::verify_batch_window(const int32_t* tokens, int64_t pos0, int T
         ms_tail = std::chrono::duration<double, std::milli>(Clk::now() - t_tl0).count();
         const double ms_tot = std::chrono::duration<double, std::milli>(Clk::now() - t_win0).count();
         basalt::log::info("basalt specprof",
-                          "verify T=%d: total=%.2f ms (rsyc=%.2f gmoe=%.2f cmoe=%.2f tail=%.2f | gpu=%d cpu=%d)",
-                          T, ms_tot, ms_rsyc, ms_gmoe, ms_cmoe, ms_tail, prof_ngpu, prof_ncpu);
+                          "batch n=%d T=%d: total=%.2f ms (rsyc=%.2f gmoe=%.2f cmoe=%.2f tail=%.2f | gpu=%d cpu=%d)",
+                          n_sess, T, ms_tot, ms_rsyc, ms_gmoe, ms_cmoe, ms_tail, prof_ngpu, prof_ncpu);
     }
-    pos_ = pos0 + T;
     return true;
 }
 
@@ -936,7 +1064,7 @@ bool NemoSession::mtp_forward_batch(const int32_t* tokens, const uint16_t* prev_
     }
     const ExpertLayer& mel = m_.pack().mtp_experts;
     const int mtp_cpu_slot = (spec_cpu_ring_++) & (kSpecH2DRing - 1);
-    float* mtp_cpu_sum_slot = spec_cpu_sum_host_ + (size_t) mtp_cpu_slot * (size_t) kMaxSpecWindow * g.n_latent;
+    float* mtp_cpu_sum_slot = spec_cpu_sum_host_ + (size_t) mtp_cpu_slot * (size_t) kMaxBatchTokens * g.n_latent;
 
     // Deduplicate active experts across B tokens (for B=1, up to g.n_used = 10 experts).
     std::array<int, 512> map_idx;
