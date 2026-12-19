@@ -99,7 +99,40 @@ log (`opt/PLAN.md`), which is a separate performance issue, not a correctness on
    calibrated EXL3/QTIP-family trellis quantization with Hessian-aware rounding — which remains
    the top quality-roadmap item.
 
-## 6. Roadmap for closing the gap
+## 6. Task-level accuracy: does the divergence cost capability?
+
+KL measures *difference*, not *badness* — the decisive question is whether task accuracy degrades.
+Measured on the production server (q3k2k pack, `--kv q4`, greedy):
+
+| Benchmark | Result | Reference point |
+|---|---:|---|
+| **GSM8K** (200 items, exact numeric match) | **95.0%** | math is the most KL-sensitive domain in the distribution measurement |
+| HumanEval | *(in progress)* | |
+| Tool-calling | see analysis below | no published reference for this preview model |
+
+**Reading:** 95% on GSM8K — the domain where the KL shift is largest — means the quant does not
+materially cost math capability. The KL divergence is dominated by near-tied reasoning-path forks
+(both correct), exactly as the `ho_math` analysis predicted. Distribution divergence ≠ capability loss.
+
+### Tool-calling wire format (resolved 2026-12-19)
+
+The model writes mistral's **pre-v11 array form** `[TOOL_CALLS][{"name": N, "arguments": {...}}]`,
+not the chat template's canonical v11+ `name[ARGS]` shape — consistently across temperatures and
+even against canonical few-shot examples (the format is trained-in; `[ARGS]` exists in vocab but
+the model does not emit it). The engine's grammar constraint was always array-shaped; the serving
+dialect now parses, renders and forces the array form end-to-end (commits `2838896`, `678c14d`).
+
+Behavioral findings on the production server:
+
+- **Simple-semantics calls (weather): 6/6 correct** end-to-end at any reasoning effort.
+- **Ambiguous-semantics calls (file search): correct at `reasoning_effort=low`**, unreliable at
+  default/high — the model over-deliberates on glob-vs-regex semantics until the token budget is
+  spent. This is model behavior (a preview model), not serving plumbing: Mistral's own guidance is
+  low effort for simple/latency-sensitive calls, and agentic harnesses should pass it.
+- Grammar-constrained decoding costs decode speed (roughly half or worse, inherent to constraint
+  enforcement in any engine) — relevant for high-frequency agentic loops.
+
+## 7. Roadmap for closing the gap
 
 1. **EXL3-family calibrated quantization** for routed experts (expected largest win; the
    sensitivity analysis in `quant-landscape.md` suggests meaningful KL reduction at similar size).

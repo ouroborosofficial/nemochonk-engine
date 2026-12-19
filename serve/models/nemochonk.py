@@ -411,6 +411,9 @@ class NemoChonk(Dialect):
     image_start = ""
     in_engine_vision = True
     reasoning_close = THINK_CLOSE
+    # after a forced close the reply must answer, not deliberate again: the [THINK] control token is one id,
+    # so banning it by text is exact (the budget death spiral otherwise reads close -> reopen -> deliberate)
+    reasoning_ban = THINK_OPEN
     marked_controls = (TOOL_CALLS, TOOL_ARGS)
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
             "supports_system_role": True, "supports_preserve_reasoning": False}
