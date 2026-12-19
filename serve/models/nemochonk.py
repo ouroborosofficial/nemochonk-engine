@@ -134,6 +134,7 @@ class NemoChonkTemplate:
                 text = _content_text(msg.get("content"))
                 if text:
                     parts.append(text)
+                entries = []
                 for call in msg.get("tool_calls") or []:
                     fn = call.get("function") or call
                     arguments = fn.get("arguments")
@@ -142,7 +143,11 @@ class NemoChonkTemplate:
                             arguments = json.loads(arguments) if arguments.strip() else {}
                         except json.JSONDecodeError:
                             pass
-                    parts.extend([TOOL_CALLS, str(fn["name"]), TOOL_ARGS, _json(arguments if arguments is not None else {})])
+                    entries.append({"name": str(fn["name"]), "arguments": arguments if arguments is not None else {}})
+                if entries:
+                    # the wire form the model writes and the engine's grammar constrains to (mistral's pre-v11
+                    # shape, adapter.cpp): one [TOOL_CALLS] block whose array holds every call of the turn
+                    parts.extend([TOOL_CALLS, _json(entries)])
                 parts.append(EOS)
             elif role == "tool":
                 parts.extend([RESULTS_OPEN, _content_text(msg.get("content")), RESULTS_CLOSE])
@@ -429,6 +434,8 @@ class NemoChonk(Dialect):
         return NemoChonkParser(thinking, tools, stream_tools)
 
     def forced_opening(self, name: str | None) -> str:
+        # the array wire form (see the template): a forced call opens the block, the array and its first entry,
+        # and the model writes the arguments' json; the grammar closes object and array behind them
         if name is None:
-            return TOOL_CALLS
-        return TOOL_CALLS + name + TOOL_ARGS
+            return TOOL_CALLS + "["
+        return TOOL_CALLS + '[{"name": ' + _json(str(name)) + ', "arguments": '

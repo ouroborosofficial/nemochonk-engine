@@ -44,7 +44,7 @@ class RenderFraming(unittest.TestCase):
             {"role": "user", "content": "thanks"},
         ], tools=[WEATHER_TOOL])
         self.assertEqual(text, "<s>[AVAILABLE_TOOLS]" + TOOLS_JSON + "[/AVAILABLE_TOOLS]" + SETTINGS +
-                         "[INST]weather in paris?[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}</s>"
+                         "[INST]weather in paris?[/INST][TOOL_CALLS][{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}]</s>"
                          "[TOOL_RESULTS]sunny, 22C[/TOOL_RESULTS][INST]thanks[/INST]")
 
     def test_parallel_calls_and_results_match_mistral_common_v15(self):
@@ -57,8 +57,8 @@ class RenderFraming(unittest.TestCase):
             {"role": "tool", "content": "rainy"},
             {"role": "user", "content": "thanks"},
         ], tools=[WEATHER_TOOL])
-        self.assertIn("[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}"
-                      "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"London\"}</s>"
+        self.assertIn("[TOOL_CALLS][{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}, "
+                      "{\"name\": \"get_weather\", \"arguments\": {\"city\": \"London\"}}]</s>"
                       "[TOOL_RESULTS]sunny[/TOOL_RESULTS][TOOL_RESULTS]rainy[/TOOL_RESULTS]", text)
 
     def test_reasoning_in_history_is_a_think_block(self):
@@ -78,7 +78,7 @@ class RenderFraming(unittest.TestCase):
             {"role": "user", "content": "ok"},
         ], tools=[WEATHER_TOOL])
         self.assertIn("[/INST][THINK]should check[/THINK]let me look"
-                      "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Oslo\"}</s>"
+                      "[TOOL_CALLS][{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Oslo\"}}]</s>"
                       "[TOOL_RESULTS]cold[/TOOL_RESULTS][INST]ok[/INST]", text)
 
 
@@ -142,8 +142,8 @@ class Markers(unittest.TestCase):
         self.assertEqual(len(set(tags.values())), len(tags))
 
     def test_the_forced_opening_is_the_v15_call_shape(self):
-        self.assertEqual(NemoChonk().forced_opening("get_weather"), "[TOOL_CALLS]get_weather[ARGS]")
-        self.assertEqual(NemoChonk().forced_opening(None), "[TOOL_CALLS]")
+        self.assertEqual(NemoChonk().forced_opening("get_weather"), '[TOOL_CALLS][{"name": "get_weather", "arguments": ')
+        self.assertEqual(NemoChonk().forced_opening(None), "[TOOL_CALLS][")
 
 
 def parse(chunks, tools=None, stream_tools=True):
