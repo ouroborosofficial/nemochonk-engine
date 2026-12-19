@@ -318,7 +318,8 @@ void NemoCpuMoePool::worker_main(int /*id*/) {
             else if (ph == 9) drain_exl3b_prep(slot);
             else if (ph == 10) drain_exl3b_up(slot);
             else if (ph == 11) drain_exl3b_mid(slot);
-            else if (ph == 12) drain_exl3b_down_acc(slot);
+            else if (ph == 12) drain_exl3b_down_rows(slot);
+            else if (ph == 13) drain_exl3b_acc(slot);
         }
         s.active_workers.fetch_sub(1, std::memory_order_release);
     }
@@ -621,7 +622,39 @@ void NemoCpuMoePool::drain_exl3b_mid(int slot) {
     }
 }
 
-void NemoCpuMoePool::drain_exl3b_down_acc(int slot) {
+// rows of w2, phase 12: task = (job, row-tile).  The finish+accumulate is a SEPARATE phase (13): an accumulate
+// task that ran before the rows it reads would race, exactly why decode's 7/8 are two phases as well.
+void NemoCpuMoePool::drain_exl3b_down_rows(int slot) {
+    namespace cpu = kernels::cpu;
+    PhaseSlot& s = slots_[slot];
+    const int n_tasks = s.total_tasks;
+    const int n_ff = n_ff_;
+    const size_t trellis = cpu::exl3_matrix_bytes(gu_type_, n_in_, n_ff_);
+    const cpu::Exl3Isa isa = exl3_pick_isa();
+    const int row_tasks = n_in_ / 256;
+    for (;;) {
+        const int t = s.next_task.fetch_add(1, std::memory_order_relaxed);
+        if (t >= n_tasks) break;
+        const int j = t / row_tasks;
+        const int r0 = (t - j * row_tasks) * 256;
+        const int p0 = bjob_pair_off_[j];
+        const int m = bjobs_[j].n_tok;
+        for (int c0 = 0; c0 < m; c0 += cpu::kExl3MaxTokens) {
+            const int cn = std::min(cpu::kExl3MaxTokens, m - c0);
+            const cpu::Exl3Act* ap[cpu::kExl3MaxTokens];
+            float* outp[cpu::kExl3MaxTokens];
+            for (int u = 0; u < cn; ++u) {
+                ap[u] = &exl3b_act2_[p0 + c0 + u];
+                outp[u] = exl3b_y_[p0 + c0 + u];
+            }
+            cpu::exl3_rows(isa, gu_type_, bjobs_[j].blob + trellis, n_ff, ap, cn, outp, r0, r0 + 256);
+        }
+        s.done_tasks.fetch_add(1, std::memory_order_release);
+    }
+}
+
+// finish + weighted accumulate, phase 13: task = output 128-block over disjoint rows, every pair in turn
+void NemoCpuMoePool::drain_exl3b_acc(int slot) {
     namespace cpu = kernels::cpu;
     PhaseSlot& s = slots_[slot];
     const int n_tasks = s.total_tasks;
@@ -631,46 +664,26 @@ void NemoCpuMoePool::drain_exl3b_down_acc(int slot) {
     const size_t trellis = cpu::exl3_matrix_bytes(gu_type_, n_in_, n_ff_);
     const size_t vec_off = 2 * trellis + 256;
     const cpu::Exl3Isa isa = exl3_pick_isa();
-    const int row_tasks = n_in / 256;   // rows phases and the accumulate share the task space: rows first
     for (;;) {
         const int t = s.next_task.fetch_add(1, std::memory_order_relaxed);
         if (t >= n_tasks) break;
-        if (t < n_jobs_ * row_tasks) {
-            // rows of w2: task = (job, row-tile)
-            const int j = t / row_tasks;
-            const int r0 = (t - j * row_tasks) * 256;
+        const int r0 = t * 128;
+        float acc[128][kMaxBatchTok]{};
+        for (int j = 0; j < n_jobs_; ++j) {
+            const uint8_t* vec = bjobs_[j].blob + vec_off;
             const int p0 = bjob_pair_off_[j];
             const int m = bjobs_[j].n_tok;
-            for (int c0 = 0; c0 < m; c0 += cpu::kExl3MaxTokens) {
-                const int cn = std::min(cpu::kExl3MaxTokens, m - c0);
-                const cpu::Exl3Act* ap[cpu::kExl3MaxTokens];
-                float* outp[cpu::kExl3MaxTokens];
-                for (int u = 0; u < cn; ++u) {
-                    ap[u] = &exl3b_act2_[p0 + c0 + u];
-                    outp[u] = exl3b_y_[p0 + c0 + u];
-                }
-                cpu::exl3_rows(isa, gu_type_, bjobs_[j].blob + trellis, n_ff, ap, cn, outp, r0, r0 + 256);
+            for (int u = 0; u < m; ++u) {
+                float* y = exl3b_y_[p0 + u];
+                cpu::exl3_finish(isa, y, vec + 2 * (n_in + n_ff) + 2 * n_ff, r0, r0 + 128);
+                const float w = bjobs_[j].weight[u];
+                const int tok = bjobs_[j].tok_idx[u];
+                for (int i = 0; i < 128; ++i) acc[i][tok] += w * y[r0 + i];
             }
-        } else {
-            // finish + weighted accumulate: task = output 128-block over disjoint rows, every pair in turn
-            const int r0 = (t - n_jobs_ * row_tasks) * 128;
-            float acc[128][kMaxBatchTok]{};
-            for (int j = 0; j < n_jobs_; ++j) {
-                const uint8_t* vec = bjobs_[j].blob + vec_off;
-                const int p0 = bjob_pair_off_[j];
-                const int m = bjobs_[j].n_tok;
-                for (int u = 0; u < m; ++u) {
-                    float* y = exl3b_y_[p0 + u];
-                    cpu::exl3_finish(isa, y, vec + 2 * (n_in + n_ff) + 2 * n_ff, r0, r0 + 128);
-                    const float w = bjobs_[j].weight[u];
-                    const int tok = bjobs_[j].tok_idx[u];
-                    for (int i = 0; i < 128; ++i) acc[i][tok] += w * y[r0 + i];
-                }
-            }
-            for (int b = 0; b < B; ++b) {
-                float* dst = out_sum_ + (size_t) b * n_in + r0;
-                for (int i = 0; i < 128; ++i) dst[i] = acc[i][b];
-            }
+        }
+        for (int b = 0; b < B; ++b) {
+            float* dst = out_sum_ + (size_t) b * n_in + r0;
+            for (int i = 0; i < 128; ++i) dst[i] = acc[i][b];
         }
         s.done_tasks.fetch_add(1, std::memory_order_release);
     }
@@ -706,7 +719,8 @@ bool NemoCpuMoePool::run_batch_exl3(int type, const CpuBatchExpertJob* jobs, int
     wake_and_wait(9, total_pairs, [&](int slot) { drain_exl3b_prep(slot); });
     wake_and_wait(10, n_jobs * (n_ff / 256), [&](int slot) { drain_exl3b_up(slot); });
     wake_and_wait(11, total_pairs, [&](int slot) { drain_exl3b_mid(slot); });
-    wake_and_wait(12, n_jobs * (n_in / 256) + n_in / 128, [&](int slot) { drain_exl3b_down_acc(slot); });
+    wake_and_wait(12, n_jobs * (n_in / 256), [&](int slot) { drain_exl3b_down_rows(slot); });
+    wake_and_wait(13, n_in / 128, [&](int slot) { drain_exl3b_acc(slot); });
     return true;
 }
 

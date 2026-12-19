@@ -115,7 +115,8 @@ private:
     void drain_exl3b_prep(int slot);
     void drain_exl3b_up(int slot);
     void drain_exl3b_mid(int slot);
-    void drain_exl3b_down_acc(int slot);
+    void drain_exl3b_down_rows(int slot);
+    void drain_exl3b_acc(int slot);
 
     void drain_exl3_up(int slot);
     void drain_exl3_mid(int slot);
