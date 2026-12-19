@@ -6,7 +6,7 @@ import threading
 import time
 
 from serve.engine.mock import Engine
-from serve.frontend import LITERAL_TAGS, ChatTemplate
+from serve.frontend import ChatTemplate
 from serve.prompt import CTX_SLACK
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
@@ -247,14 +247,19 @@ class ServiceCore:
 
     @property
     def marks(self) -> dict:
-        """Control token id -> the mark the Detokenizer writes for it: the dialect's tags its reply parser reads by id."""
+        """Control token id -> the mark the Detokenizer writes for it: the dialect's tags its reply parser reads by id.
+        The mark is the one the dialect's literal_tags gives the tag, so a written tag in a message and the token in a
+        reply are the same character to the parser (LITERAL_TAGS covers the tags every dialect shares)."""
         if self._marks is None:
             marks = {}
+            tags = self.literals
             for tag in self.dialect.marked_controls:
                 ids = self.tok.encode(tag, parse_special=True)
                 if len(ids) != 1 or ids == self.tok.encode(tag, parse_special=False):
                     raise ValueError(f"the tokenizer has no control token {tag}, which this model's replies are read by")
-                marks[ids[0]] = LITERAL_TAGS[tag]
+                if tag not in tags:
+                    raise ValueError(f"the dialect's literal_tags has no mark for {tag}, which its replies are read by")
+                marks[ids[0]] = tags[tag]
             self._marks = marks
         return self._marks
 

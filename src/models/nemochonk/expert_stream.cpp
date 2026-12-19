@@ -97,8 +97,10 @@ struct ExpertStream::Impl {
     std::condition_variable cv_jobs;
     std::condition_variable cv_ready;
     std::deque<Job> jobs;
+    int active_jobs = 0;
     std::vector<std::thread> workers;
     bool quit = false;
+    bool cache_lent = false;
     uint64_t tick = 0;
     uint64_t lookups = 0;
     uint64_t static_hits = 0;
@@ -191,6 +193,7 @@ struct ExpertStream::Impl {
                 if (quit) return;
                 job = jobs.front();
                 jobs.pop_front();
+                ++active_jobs;
                 pins[(size_t) job.pin_slot].state = PinReading;
             }
 
@@ -222,14 +225,17 @@ struct ExpertStream::Impl {
 
             std::lock_guard<std::mutex> lk(mu);
             if (e != cudaSuccess) {
+                --active_jobs;
                 pins[(size_t) job.pin_slot].state = PinFree;
                 set_error_locked(cuda_error("queueing an expert H2D copy", e));
+                cv_ready.notify_all();
                 continue;
             }
             CacheSlot& s = slots[(size_t) job.cache_slot];
             s.event_valid = true;
             s.filling = false;
             pins[(size_t) job.pin_slot].state = PinDma;
+            --active_jobs;
             cv_ready.notify_all();
         }
     }
@@ -712,6 +718,8 @@ struct ExpertStream::Impl {
         dyn_vram_bytes = 0;
         slot_stride = 0;
         zero_nvme_active = false;
+        cache_lent = false;
+        active_jobs = 0;
         tick = 0;
         lookups = 0;
         static_hits = 0;
@@ -723,12 +731,85 @@ struct ExpertStream::Impl {
         opened = false;
     }
 
+    bool lend_dynamic(std::string& err) {
+        if (!opened) {
+            err = "expert stream: not open";
+            return false;
+        }
+        if (cache_dev == nullptr || cache_lent) return true;
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            // active_jobs covers a worker's host memcpy after it popped its job; jobs alone do not.  Decode calls are
+            // quiescent by the lending contract, so once both are empty no worker can touch cache_dev again.
+            cv_ready.wait(lk, [&] { return jobs.empty() && active_jobs == 0; });
+        }
+        cudaError_t e = cudaSuccess;
+        {
+            std::lock_guard<std::mutex> submit(submit_mu);
+            e = cudaStreamSynchronize(copy_stream);
+        }
+        if (e != cudaSuccess) {
+            err = "expert stream: " + cuda_error("synchronizing lent expert copies", e);
+            return false;
+        }
+        e = cudaFree(cache_dev);
+        if (e != cudaSuccess) {
+            err = "expert stream: " + cuda_error("cudaFree lent dynamic expert cache", e);
+            return false;
+        }
+        cache_dev = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (CacheSlot& s : slots) {
+                s.owner = -1;
+                s.tick = 0;
+                s.filling = false;
+                s.bg_filling = false;
+                s.event_valid = false;
+            }
+            std::fill(key_slot.begin(), key_slot.end(), -1);
+            for (PinSlot& pin : pins) pin.state = PinFree;
+            bg_promo_inflight = false;
+            cache_lent = true;
+        }
+        return true;
+    }
+
+    bool reclaim_dynamic(std::string& err) {
+        if (!opened) {
+            err = "expert stream: not open";
+            return false;
+        }
+        if (!cache_lent) return true;
+        core::OnDevice here(p.device);
+        void* ptr = nullptr;
+        const cudaError_t e = cudaMalloc(&ptr, (size_t) dyn_vram_bytes);
+        if (e != cudaSuccess) {
+            err = "expert stream: " + cuda_error("cudaMalloc reclaimed dynamic expert cache", e);
+            return false;
+        }
+        cache_dev = (uint8_t*) ptr;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            cache_lent = false;
+        }
+        return true;
+    }
+
     bool prepare(int block, const int32_t* experts, int count, Prepared& out, std::string& err) {
         out.refs.clear();
         out.order.clear();
         if (!opened || experts == nullptr || count <= 0) {
             err = "expert stream: malformed prepare request";
             return false;
+        }
+        if (cache_lent) {
+            // A failed reclaim after the last picture is retried here rather than becoming a permanent decoder fault.
+            std::string reclaim_err;
+            if (!reclaim_dynamic(reclaim_err)) {
+                err = reclaim_err;
+                return false;
+            }
         }
         if (block < 0 || block >= (int) layer_of_block.size() || layer_of_block[(size_t) block] < 0) {
             err = "expert stream: block " + std::to_string(block) + " is not a MoE block";
@@ -867,6 +948,14 @@ struct ExpertStream::Impl {
         if (!opened || !zero_nvme_active || experts == nullptr || count <= 0 || count > HybridPlan::kMaxReq) {
             err = "expert stream: malformed lookup_hybrid request";
             return false;
+        }
+        if (cache_lent) {
+            // A failed reclaim after the last picture is retried here rather than becoming a permanent decoder fault.
+            std::string reclaim_err;
+            if (!reclaim_dynamic(reclaim_err)) {
+                err = reclaim_err;
+                return false;
+            }
         }
         if (block < 0 || block >= (int) layer_of_block.size() || layer_of_block[(size_t) block] < 0) {
             err = "expert stream: block " + std::to_string(block) + " is not a MoE block";
@@ -1085,5 +1174,9 @@ int ExpertStream::slots_for_block(int block) const {
         ? (impl_->layer_end[(size_t) layer] - impl_->layer_begin[(size_t) layer]) : 0;
     return (impl_->static_slot_count / std::max(impl_->layer_count(), 1)) + dyn;
 }
+bool ExpertStream::lend_dynamic(std::string& err) { return impl_->lend_dynamic(err); }
+bool ExpertStream::reclaim_dynamic(std::string& err) { return impl_->reclaim_dynamic(err); }
+bool ExpertStream::dynamic_lent() const { return impl_->cache_lent; }
+uint64_t ExpertStream::dynamic_bytes() const { return impl_->dyn_vram_bytes; }
 
 }  // namespace basalt::models::nemochonk

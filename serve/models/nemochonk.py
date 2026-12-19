@@ -1,24 +1,27 @@
-"""The NemoChonk (Mistral 5 Nano) dialect: the Mistral instruct format in pure Python - `<s>[INST]...[/INST]` turns,
-`[TOOL_CALLS][{...}]` JSON-array tool calls, `[TOOL_RESULTS]` blocks.
+"""The NemoChonk (Mistral 5 Nano) dialect: the mistral-common v15 instruct format in pure Python.
 
 The preview checkpoint ships no chat template of its own (the pack's tokenizer sections carry the tekken BPE tables
-and the special-token inventory, not a jinja file), so this renders the documented mistral-common instruct format
-directly:
+and the special-token inventory, not a jinja file), so this renders the v15 instruct encoding exactly as
+mistral-common's tokenizer does (its version is `v15` in tekken.json):
 
-  system prompt: folded into the first user instruction, `<s>[INST] system\\n\\nuser [/INST]`
-  tools:         `[AVAILABLE_TOOLS][{"type": "function", "function": {...}}][/AVAILABLE_TOOLS]` before the user turn
-                 they apply to (mistral-common places them ahead of the conversation's instructions)
-  calls:         `[TOOL_CALLS][{"name": N, "arguments": {...}}]` - a JSON array, one object a call
-  tool results:  `[TOOL_RESULTS]\n[{"content": ..., "call_id": ...}]\n[/TOOL_RESULTS]`
+  system prompt: `<s>[SYSTEM_PROMPT]sys[/SYSTEM_PROMPT]` ahead of the first instruction
+  tools:         `[AVAILABLE_TOOLS][{"type": "function", "function": {...}}][/AVAILABLE_TOOLS]` before the settings
+  settings:      `[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]` before the first `[INST]`; the
+                 builder in tekken.json accepts low, high and max and defaults to high, so thinking off renders as
+                 low, the format's minimum (there is no true off)
+  user turns:    `[INST]text[/INST]`, no spaces inside the brackets
+  assistant:     `[THINK]reasoning[/THINK]content[TOOL_CALLS]name[ARGS]{"json": "args"}</s>` - the think block when
+                 the turn reasoned, one `[TOOL_CALLS]name[ARGS]json` per call, then `</s>`
+  tool results:  one `[TOOL_RESULTS]content[/TOOL_RESULTS]` block per result, in the calls' order
 
-No thinking blocks: the format has no reasoning channel (supports_reasoning_effort stays False).
-Version pinning against mistral-common's exact v15 layout (whitespace inside the tool blocks, the system-prompt
-folding corner cases) is Tier-3 work, tracked in the engine plan beside the chat-template question.
+The reply parser reads `[TOOL_CALLS]` and `[ARGS]` as the Detokenizer's marks of their control tokens (the dialect's
+marked_controls), so text the model writes that merely spells them stays text. `[THINK]` and `[/THINK]` are not
+control tokens in the tekken inventory (is_control false): they are single tokens of their own and arrive as their
+literal text, which no ordinary text can spell (the tokenizer reads it as the tokens either way).
 """
 from __future__ import annotations
 
 import json
-import re
 
 from serve import frontend
 from serve.frontend import Event, ToolCall
@@ -33,11 +36,33 @@ TOOLS_CLOSE = "[/AVAILABLE_TOOLS]"
 RESULTS_OPEN = "[TOOL_RESULTS]"
 RESULTS_CLOSE = "[/TOOL_RESULTS]"
 TOOL_CALLS = "[TOOL_CALLS]"
-TOOL_CONTENT = "[TOOL_CONTENT]"
+TOOL_ARGS = "[ARGS]"
+SYSTEM_OPEN = "[SYSTEM_PROMPT]"
+SYSTEM_CLOSE = "[/SYSTEM_PROMPT]"
+SETTINGS_OPEN = "[MODEL_SETTINGS]"
+SETTINGS_CLOSE = "[/MODEL_SETTINGS]"
+THINK_OPEN = "[THINK]"
+THINK_CLOSE = "[/THINK]"
+
+# the marks the Detokenizer writes for the call control tokens, pinned here so the parser knows them: the dialect's
+# literal_tags pins the same, clear of the CONTROL_MARK0 run the tokenizer's other control tokens take (the tekken inventory
+# caps its special tokens at 1000, and CONTROL_MARK0 + 1000 is below these)
+MARK_CALLS = "\U000F1400"
+MARK_ARGS = "\U000F1401"
+PINNED_MARKS = {TOOL_CALLS: MARK_CALLS, TOOL_ARGS: MARK_ARGS}
+MARK_TEXT = {MARK_CALLS: TOOL_CALLS, MARK_ARGS: TOOL_ARGS}
 
 
 def _json(value) -> str:
     return json.dumps(value, ensure_ascii=False)
+
+
+def _is_text_part(item) -> bool:
+    return isinstance(item, dict) and item.get("type") in ("text", "input_text")
+
+
+def _is_image_part(item) -> bool:
+    return isinstance(item, dict) and item.get("type") in ("image", "image_url", "input_image")
 
 
 def _content_text(content) -> str:
@@ -45,15 +70,31 @@ def _content_text(content) -> str:
         return content
     if not isinstance(content, (list, tuple)):
         return ""
+    # mistral-common's compatibility rule: text chunks followed by one closing image are encoded image-first.
+    # An image already first, or one with text after it, stays exactly where the content list puts it.
+    if len(content) >= 2 and _is_image_part(content[-1]) and all(_is_text_part(x) for x in content[:-1]):
+        content = [content[-1], *content[:-1]]
     parts: list[str] = []
     for item in content:
-        if isinstance(item, dict) and item.get("type") == "text":
+        if _is_text_part(item):
             parts.append(str(item.get("text", "")))
+        elif _is_image_part(item):
+            parts.append("[IMG]")
     return "".join(parts)
 
 
+def _model_settings(reasoning_effort=None, enable_thinking=True, **_) -> str:
+    """The first instruction's model-settings block; mistral-common defaults Nano to high. Thinking off is the
+    format's minimum, low: the settings builder accepts no true off (`accepts_none` only defaults an absent effort)."""
+    effort = reasoning_effort or ("low" if enable_thinking is False else "high")
+    if not isinstance(effort, str) or effort.lower() not in ("low", "high", "max"):
+        raise ValueError("reasoning_effort must be one of low, high or max")
+    settings = {"reasoning_effort": effort.lower()}
+    return SETTINGS_OPEN + _json(settings) + SETTINGS_CLOSE
+
+
 class NemoChonkTemplate:
-    """Renders conversations in the Mistral instruct format without Jinja."""
+    """Renders conversations in the Mistral v15 instruct format without Jinja."""
 
     source = "nemochonk mistral-instruct encoder (serve/models/nemochonk.py)"
 
@@ -62,7 +103,7 @@ class NemoChonkTemplate:
         messages,
         tools=None,
         add_generation_prompt: bool = True,
-        **_,
+        **kwargs,
     ) -> str:
         if not isinstance(messages, (list, tuple)) or not messages:
             raise ValueError("messages must be a non-empty list of message dictionaries")
@@ -73,162 +114,241 @@ class NemoChonkTemplate:
             else:
                 wrapped_tools.append(t)
 
-        system = ""
-        rest = list(messages)
-        if rest and rest[0].get("role") == "system":
-            system = _content_text(rest[0].get("content"))
-            rest = rest[1:]
-
-        parts: list[str] = []
-        if wrapped_tools:
-            parts.extend([TOOLS_OPEN, _json(wrapped_tools), TOOLS_CLOSE])
-
-        pending_results: list[str] = []
-        for msg in rest:
+        parts: list[str] = [BOS]
+        first_user = True
+        for msg in messages:
             role = msg.get("role")
-            if role == "user":
-                text = _content_text(msg.get("content"))
-                if system:
-                    text = system + "\n\n" + text
-                    system = ""
-                parts.extend([BOS, INST, " ", text, " ", INST_END])
+            if role == "system":
+                parts.extend([SYSTEM_OPEN, _content_text(msg.get("content")), SYSTEM_CLOSE])
+            elif role == "user":
+                if first_user:
+                    if wrapped_tools:
+                        parts.extend([TOOLS_OPEN, _json(wrapped_tools), TOOLS_CLOSE])
+                    parts.append(_model_settings(**kwargs))
+                    first_user = False
+                parts.extend([INST, _content_text(msg.get("content")), INST_END])
             elif role == "assistant":
+                reasoning = msg.get("reasoning_content")
+                if reasoning:
+                    parts.extend([THINK_OPEN, str(reasoning), THINK_CLOSE])
                 text = _content_text(msg.get("content"))
-                calls = msg.get("tool_calls")
-                if calls:
-                    objs = []
-                    for call in calls:
-                        fn = call.get("function") or call
-                        arguments = fn.get("arguments")
-                        if isinstance(arguments, str):
-                            arguments = json.loads(arguments) if arguments.strip() else {}
-                        objs.append({"name": str(fn["name"]), "arguments": arguments or {}})
-                    parts.append(TOOL_CALLS + _json(objs))
                 if text:
-                    parts.extend([" ", text])
+                    parts.append(text)
+                for call in msg.get("tool_calls") or []:
+                    fn = call.get("function") or call
+                    arguments = fn.get("arguments")
+                    if isinstance(arguments, str):
+                        try:
+                            arguments = json.loads(arguments) if arguments.strip() else {}
+                        except json.JSONDecodeError:
+                            pass
+                    parts.extend([TOOL_CALLS, str(fn["name"]), TOOL_ARGS, _json(arguments if arguments is not None else {})])
                 parts.append(EOS)
             elif role == "tool":
-                text = _content_text(msg.get("content"))
-                entry = {"content": text}
-                call_id = msg.get("tool_call_id")
-                if call_id is not None:
-                    entry["call_id"] = str(call_id)
-                pending_results.append(_json(entry))
-                # tool results come as one block after the assistant's calls; the next non-tool message flushes it
-                continue
+                parts.extend([RESULTS_OPEN, _content_text(msg.get("content")), RESULTS_CLOSE])
             else:
                 raise ValueError(f"unsupported role {role!r}")
-            if pending_results:
-                parts.extend([BOS, RESULTS_OPEN, "\n[", ", ".join(pending_results), "]\n", RESULTS_CLOSE, EOS])
-                pending_results = []
-        if pending_results:
-            parts.extend([BOS, RESULTS_OPEN, "\n[", ", ".join(pending_results), "]\n", RESULTS_CLOSE, EOS])
+        if first_user:
+            raise ValueError("messages must contain a user instruction")
 
         # the generation prompt needs nothing added: the format's last instruction already closes with [/INST],
         # which the assistant's answer follows directly
         return "".join(parts)
 
 
-# the tokens of the format, for the parser: a reply ends at </s>, a tool call opens at [TOOL_CALLS]
-CALLS_RE = re.compile(re.escape(TOOL_CALLS) + r"\s*(\[.*?\])\s*(?=" + re.escape(EOS) + "|$)", re.S)
-
-
-THINK_OPEN = "[THINK]"
-THINK_CLOSE = "[/THINK]"
-_THINK_MARKERS = (THINK_OPEN, THINK_CLOSE)
+def _unmark(text: str) -> str:
+    """The text as the client reads it: a control-token mark that ended up in it (a call abandoned as malformed)
+    is the token's spelling."""
+    if MARK_CALLS in text or MARK_ARGS in text:
+        for mark, tag in MARK_TEXT.items():
+            text = text.replace(mark, tag)
+    return text
 
 
 class NemoChonkParser:
-    """Incremental parser of NemoChonk assistant output: [THINK]...[/THINK] reasoning, content,
-    then [TOOL_CALLS][...] as tool calls.
+    """Incremental parser of the v15 reply: an optional `[THINK]` block of reasoning, the answer's text, and
+    `[TOOL_CALLS]name[ARGS]json` calls, one after another. `state` is "between" (the reply or a call may still
+    open), "reasoning", "content" or "call"; the server reads it for the thinking budget and the forced call.
 
-    Two streaming layers: the think filter strips the reasoning markers and routes their content to
-    reasoning events; the text outside them falls through to the content/tool-call machine. Both
-    markers are special tokens, so they always arrive whole in the detokenized stream - but a feed
-    boundary can still split their spelling across chunks, hence the prefix hold-back.
-    """
+    The call tokens arrive as their marks (the dialect's marked_controls); everything the marks never touch that
+    only spells them is text. The arguments' end is the JSON value's own end, which a JsonPrefix reads as it
+    streams: neither a following call nor the turn's end needs to arrive first."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
-        self.state = "content"          # downstream machine: content vs inside [TOOL_CALLS]
-        self.thinking_open = False      # inside [THINK]...[/THINK]
+        self.state = "between"
         self.buf = ""
+        self.stream_tools = stream_tools
         self.tools = tools
-        self.done_calls: list[ToolCall] = []
-        self._calls_emitted = False
+        self.sub = "name"               # inside a call: name | args
+        self.call: ToolCall | None = None
+        self.name = ""
+        self.raw = ""                   # the arguments' text so far
+        self.streamed = 0               # characters of them already streamed
+        self.json = None                # the JsonPrefix reading them
+        self.fed = 0                    # characters of them fed to it
 
-    def _events_for(self, text: str) -> list[Event]:
-        events: list[Event] = []
-        pos = 0
-        idx = text.find(TOOL_CALLS)
-        if idx >= 0:
-            if idx > 0:
-                events.append(Event("content", text[:idx]))
-            m = CALLS_RE.search(text, idx)
-            if m and not self._calls_emitted:
-                try:
-                    objs = json.loads(m.group(1))
-                    for obj in objs:
-                        args = obj.get("arguments", {})
-                        self.done_calls.append(ToolCall(name=str(obj.get("name", "")),
-                                                        arguments=args if isinstance(args, dict) else {}))
-                    for call in self.done_calls:
-                        events.append(Event("tool_call", call=call))
-                    self._calls_emitted = True
-                except (json.JSONDecodeError, TypeError, AttributeError):
-                    pass
-            return events
+    # ------------------------------------------------------------------ helpers
+    def _content(self, out: list, text: str, kind: str = "content") -> None:
         if text:
-            events.append(Event("content", text))
-        return events
+            out.append(Event(kind, _unmark(text)))
 
-    def _think_events(self, text: str, final: bool = False) -> list[Event]:
-        """Split text on the think markers; marker content becomes reasoning events. Holds back a
-        tail that may still grow into a marker."""
-        events: list[Event] = []
-        rest = text
-        while rest:
-            idxs = [(rest.find(m), m) for m in _THINK_MARKERS if rest.find(m) >= 0]
-            if not idxs:
-                break
-            pos, marker = min(idxs)
-            if pos > 0:
-                seg, rest = rest[:pos], rest[pos:]
-                if self.thinking_open:
-                    events.append(Event("reasoning", seg))
-                else:
-                    events.extend(self._events_for(seg))
-            self.thinking_open = marker == THINK_OPEN
-            rest = rest[len(marker):]
-        if rest and self.thinking_open:
-            events.append(Event("reasoning", rest))
-            rest = ""
-        elif rest:
-            events.extend(self._events_for(rest))
-            rest = ""
-        return events
+    def _open_call(self, out: list) -> None:
+        self.state, self.sub = "call", "name"
+        self.name, self.raw, self.streamed, self.fed = "", "", 0, 0
+        self.json = frontend.JsonPrefix()
+        self.call = None
 
-    def feed(self, text: str) -> list[Event]:
-        self.buf += text
-        # hold back a tail that may still grow into a think marker, [TOOL_CALLS] or the JSON array after it
-        idx = self.buf.find(TOOL_CALLS)
-        holds = [TOOL_CALLS, THINK_OPEN, THINK_CLOSE]
-        if idx < 0:
-            keep = 0
-            for hold in holds:
-                for n in range(len(hold) - 1, 0, -1):
-                    if self.buf.endswith(hold[:n]):
-                        keep = max(keep, n)
-                        break
-            out, self.buf = self.buf[:len(self.buf) - keep], self.buf[len(self.buf) - keep:]
-            return self._think_events(out) if out else []
-        if self._calls_emitted:
-            out, self.buf = self.buf, ""
-            return self._think_events(out)
-        return []
+    def _malformed(self, out: list, head: str) -> None:
+        """A call shape the format never writes: the markup read so far is the answer's text, as written."""
+        self._content(out, head + self.raw + self.buf)
+        self.buf, self.raw = "", ""
+        self.state = "content"
+        self.call = None
+
+    # ------------------------------------------------------------------ text outside a call
+    def _between(self, out: list) -> bool:
+        buf = self.buf
+        if not buf:
+            return False
+        if buf.startswith(MARK_CALLS):
+            self.buf = buf[len(MARK_CALLS):]
+            self._open_call(out)
+            return True
+        if buf.startswith(THINK_OPEN):
+            self.buf, self.state = buf[len(THINK_OPEN):], "reasoning"
+            return True
+        if THINK_OPEN.startswith(buf):
+            return False                # the tag still arriving
+        self.state = "content"          # anything else is the answer's text; a leading piece of the tag included
+        return True
+
+    def _reasoning(self, out: list) -> bool:
+        buf = self.buf
+        if not buf:
+            return False
+        end, calls = buf.find(THINK_CLOSE), buf.find(MARK_CALLS)
+        if end >= 0 and (calls < 0 or end < calls):
+            self._content(out, buf[:end], "reasoning")
+            self.buf, self.state = buf[end + len(THINK_CLOSE):], "content"
+            return True
+        if calls >= 0:                  # the thinking ran straight into a call, never closing
+            self._content(out, buf[:calls], "reasoning")
+            self.buf = buf[calls + len(MARK_CALLS):]
+            self._open_call(out)
+            return True
+        keep = frontend.hold_back(buf, (THINK_CLOSE,))
+        if len(buf) > keep:
+            self._content(out, buf[:len(buf) - keep], "reasoning")
+            self.buf = buf[len(buf) - keep:]
+        return False
+
+    def _text(self, out: list) -> bool:
+        buf = self.buf
+        if not buf:
+            return False
+        calls = buf.find(MARK_CALLS)
+        if calls >= 0:
+            self._content(out, buf[:calls])
+            self.buf = buf[calls + len(MARK_CALLS):]
+            self._open_call(out)
+            return True
+        self._content(out, buf)
+        self.buf = ""
+        return False
+
+    # ------------------------------------------------------------------ a call
+    def _call(self, out: list) -> bool:
+        if self.sub == "name":
+            at = self.buf.find(MARK_ARGS)
+            if at < 0:
+                if MARK_CALLS in self.buf:              # a second opener where the args belong: the first is text
+                    head, self.buf = self.buf.split(MARK_CALLS, 1)
+                    self._content(out, TOOL_CALLS + head)
+                    self._open_call(out)
+                    return True
+                return False
+            self.name = self.buf[:at].strip()
+            self.buf = self.buf[at + len(MARK_ARGS):]
+            self.sub = "args"
+            if not self.name:
+                self._malformed(out, TOOL_CALLS + TOOL_ARGS)
+                return True
+            self.call = ToolCall(name=_unmark(self.name), arguments={})
+            if self.stream_tools:
+                out.append(Event("tool_start", call=self.call))
+            return True
+        # sub == "args": the JSON value streams until it closes whole
+        self.raw += self.buf
+        self.buf = ""
+        self.json.feed(self.raw[self.fed:])
+        self.fed = len(self.raw)
+        if self.json.state == "bad":
+            self._malformed(out, TOOL_CALLS + self.name + TOOL_ARGS)
+            return True
+        if self.stream_tools and self.json.safe > self.streamed:
+            out.append(Event("tool_args", self.raw[self.streamed:self.json.safe], call=self.call))
+            self.streamed = self.json.safe
+        if self.json.state != "end":
+            return False
+        end = self.json.safe                # the value's own end: what follows is not the call's
+        rest, self.raw = self.raw[end:], self.raw[:end]
+        self.buf = rest + self.buf
+        try:
+            args = json.loads(self.raw)
+        except ValueError:
+            args = {}
+        if not isinstance(args, dict):
+            args = {}
+        out.append(Event("tool_call", call=ToolCall(name=self.call.name, arguments=args, id=self.call.id)))
+        self.call = None
+        self.state = "content"
+        return True
+
+    # ------------------------------------------------------------------ interface
+    def feed(self, delta: str) -> list[Event]:
+        self.buf += delta
+        out: list[Event] = []
+        while True:
+            if self.state == "between":
+                more = self._between(out)
+            elif self.state == "reasoning":
+                more = self._reasoning(out)
+            elif self.state == "call":
+                more = self._call(out)
+            else:
+                more = self._text(out)
+            if not more:
+                return out
 
     def finish(self) -> list[Event]:
-        out, self.buf = self.buf, ""
-        return self._think_events(out)
+        """End of generation: flush what is held. A call cut off mid-way is no call: the arguments it streamed are
+        closed into valid JSON where they can be, and the markup of one that never went anywhere is text."""
+        out: list[Event] = []
+        if self.state == "call":
+            if self.sub == "name":
+                self._content(out, TOOL_CALLS + self.buf)
+            else:
+                self.raw += self.buf
+                whole = self.json.state == "end"
+                if whole:
+                    try:
+                        args = json.loads(self.raw[:self.json.safe])
+                    except ValueError:
+                        args = {}
+                    if not isinstance(args, dict):
+                        args = {}
+                    out.append(Event("tool_call", call=ToolCall(name=self.call.name, arguments=args,
+                                                                id=self.call.id)))
+                elif self.stream_tools and self.call is not None:
+                    close = self.json.closer if self.streamed else "{}"
+                    if close:
+                        out.append(Event("tool_args", close, call=self.call))
+        elif self.state == "reasoning":
+            self._content(out, self.buf, "reasoning")
+        else:
+            self._content(out, self.buf)
+        self.buf = ""
+        return out
 
 
 class NemoChonk(Dialect):
@@ -237,19 +357,31 @@ class NemoChonk(Dialect):
     stop_texts = (EOS,)
     image_pad = "[IMG]"
     image_start = ""
-    caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": False,
+    in_engine_vision = True
+    reasoning_close = THINK_CLOSE
+    marked_controls = (TOOL_CALLS, TOOL_ARGS)
+    caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
             "supports_system_role": True, "supports_preserve_reasoning": False}
+
+    def effort_level(self, level):
+        if isinstance(level, int):
+            raise ValueError("reasoning_effort must be one of low, high or max")
+        effort = str(level).lower()
+        if effort not in ("low", "medium", "high", "max"):
+            raise ValueError("reasoning_effort must be one of low, high or max")
+        return "high" if effort == "medium" else effort
 
     def template(self, source: str):
         return NemoChonkTemplate()
 
     def literal_tags(self, controls):
-        return frontend.literal_tags(controls)
+        tags = {**frontend.literal_tags(controls), **PINNED_MARKS}
+        return dict(sorted(tags.items(), key=lambda t: -len(t[0])))
 
     def parser(self, thinking: bool, tools: list[dict] | None, stream_tools: bool = True):
         return NemoChonkParser(thinking, tools, stream_tools)
 
     def forced_opening(self, name: str | None) -> str:
         if name is None:
-            return TOOL_CALLS + "["
-        return TOOL_CALLS + '[{"name": ' + _json(name) + ', "arguments": '
+            return TOOL_CALLS
+        return TOOL_CALLS + name + TOOL_ARGS

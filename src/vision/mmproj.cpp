@@ -107,7 +107,7 @@ void Mmproj::release() {
 
 Mmproj::~Mmproj() { release(); }
 
-bool Mmproj::open(const core::FileRange& range, std::string& err, const char* projector) {
+bool Mmproj::open(const core::FileRange& range, std::string& err, const char* projector, bool prefer_mapping) {
     release();
     hp_ = {};
     projector_.clear();
@@ -126,8 +126,9 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
         return fail("cannot read " + path);
     size_ = (size_t) file_bytes;
     // read whole with block-aligned unbuffered reads, so the file cache neither copies nor keeps it; a file system that
-    // refuses them, and a platform with no unbuffered descriptor, is mapped instead
-    {
+    // refuses them, and a platform with no unbuffered descriptor, is mapped instead.  A streaming tower asks for the
+    // mapping first: its bytes remain evictable file cache rather than another committed host image.
+    if (!prefer_mapping) {
         constexpr size_t kAlign = 4096, kChunk = 16u << 20;
         const int dfd = platform::open_unbuffered(path);
         void* mem = nullptr;
@@ -208,8 +209,12 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
     hp_.min_pixels = int_param("clip.vision.image_min_pixels", 0, false);
     projector_ = projector;
     hp_.proj = int_param("clip.vision.projection_dim", 0);
-    hp_.eps = (float) num("clip.vision.attention.layer_norm_epsilon", 1e-6, false);
-    hp_.rope_theta = (float) num("clip.vision.rope.freq_base", 0, false);
+    const bool pixtral = proj_type == "nemochonk_patch_merge";
+    hp_.eps = (float) num("clip.vision.attention.layer_norm_epsilon", pixtral ? 1e-5 : 1e-6, false);
+    hp_.rope_theta = (float) num("clip.vision.rope.freq_base", pixtral ? 10000.0 : 0.0, false);
+    hp_.image_token = int_param("nemochonk.vision.image_token_id", pixtral ? 10 : 0, false);
+    hp_.image_break = int_param("nemochonk.vision.image_break_token_id", pixtral ? 12 : 0, false);
+    hp_.image_end = int_param("nemochonk.vision.image_end_token_id", pixtral ? 13 : 0, false);
     if (!err.empty()) {
         release();
         return false;
@@ -221,8 +226,17 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
     }
     for (const char* k : {"clip.vision.image_mean", "clip.vision.image_std"}) {
         auto it = kv.find(k);
-        if (it == kv.end() || it->second.arr.size() != 3) return fail(std::string("missing metadata ") + k);
         const bool is_std = k[18] != 'm';
+        if (pixtral && (it == kv.end() || it->second.arr.size() != 3)) {
+            // The first NemoChonk packs omitted the processor constants.  They are fixed by the reference
+            // implementation, so accept those files instead of making their vision section unreadable.
+            static constexpr float kMean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
+            static constexpr float kStd[3] = {0.26862954f, 0.26130258f, 0.27577711f};
+            const float* v = is_std ? kStd : kMean;
+            for (int i = 0; i < 3; ++i) (is_std ? hp_.std : hp_.mean)[i] = v[i];
+            continue;
+        }
+        if (it == kv.end() || it->second.arr.size() != 3) return fail(std::string("missing metadata ") + k);
         for (int i = 0; i < 3; ++i) {
             const float val = (float) it->second.arr[i];
             if (!std::isfinite(val) || (is_std && !(val > 0.f))) return fail(std::string("invalid metadata ") + k);

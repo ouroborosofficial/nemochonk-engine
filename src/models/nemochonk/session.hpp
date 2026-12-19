@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -38,6 +39,12 @@ public:
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    bool prefill_mixed_images() const override { return m_.vision_enabled(); }
+    int prefill_mixed_chunk_rows() const override { return kPrefillMaxB; }
+    model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                               model::ImageGrid& grid) override;
+    void images_done() override;
+    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override;
     model::Result copy_logits(int row, float* out) override;
     model::Result set_logit_bias(const float* bias) override {
         if (bias == nullptr) return {};
@@ -61,8 +68,11 @@ private:
     bool reset_state(std::string& err);
     bool accept_position(int64_t pos, std::string& err);
     bool forward_token(int32_t token, int64_t pos, bool need_head, std::string& err);
+    bool forward_embedding(const uint16_t* row, int64_t pos, bool need_head, std::string& err);
+    void release_vision_loan();
     bool ensure_prefill_workspace(std::string& err);
-    bool prefill_batch_chunk(const int32_t* tokens, int64_t pos0, int B, bool paced, std::string& err);
+    bool prefill_batch_chunk(const int32_t* tokens, int64_t pos0, int B, bool paced, std::string& err,
+                             const float* const* embed_rows = nullptr);
     bool ensure_spec_workspace(std::string& err);
     bool verify_batch_window(const int32_t* tokens, int64_t pos0, int T, std::string& err);
     bool forward_multi_batch(NemoSession* const* sess, const model::DecodeRequest* reqs, int n_sess, std::string& err);
@@ -329,6 +339,10 @@ private:
     int32_t mtp_drafts_[kMaxSpecWindow]{};
     float mtp_confs_[kMaxSpecWindow]{};
     int mtp_n_draft_ = 0;
+
+    // True while this session's image encoding holds the expert cache's dynamic VRAM loan.  images_done() reclaims it.
+    bool vision_lent_ = false;
+    std::unique_lock<std::mutex> vision_gate_;
 };
 
 }  // namespace basalt::models::nemochonk

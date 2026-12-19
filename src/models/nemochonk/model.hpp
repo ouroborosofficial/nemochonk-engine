@@ -9,8 +9,11 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/models/nemochonk/wide_residual.hpp"
+#include "basalt/vision/mmproj.hpp"
+#include "basalt/vision/pixtral.hpp"
 #include "models/nemochonk/pack.hpp"
 
+#include <algorithm>
 #include <array>
 #include <map>
 #include <memory>
@@ -160,6 +163,21 @@ public:
     const std::vector<ConnectionCoefs>& coefs() const { return coefs_; }
     const ReadCoefs& final_readout() const { return final_readout_; }
 
+    /// The Pixtral projector and its streaming CUDA encoder.  `open_vision` keeps the projector file mapped (the
+    /// encoder streams layer weights from that evictable mapping); `attach_vision` allocates the one device arena,
+    /// and release_vision gives that arena back while the projector remains open for the next picture.
+    bool open_vision(std::string& err);
+    bool attach_vision(std::string& err);
+    void release_vision();
+    bool vision_attached() const { return vision_arena_ != nullptr; }
+    bool vision_enabled() const { return vision_requested_; }
+    size_t vision_workspace_bytes() const { return vision_workspace_bytes_; }
+    uint64_t vram_reserve_bytes() const {
+        return std::max<uint64_t>(1024ull << 20, (uint64_t) std::max(tiers_.vram_reserve_mib, 0) << 20);
+    }
+    const vision::Mmproj& vision_projector() const { return vision_mp_; }
+    vision::PixtralCudaEncoder& vision_encoder() { return vision_enc_; }
+
 private:
     /// Opens the pack and allocates every dense tensor, their reads queued in `reads`.
     bool load(core::LoadPlan& reads, std::string& err);
@@ -216,6 +234,12 @@ private:
     void* gdp_conv_w_ = nullptr;      // [gdp layer][16896 channels][4 taps] BF16, concatenated q|k|v
     float* gdp_a_log_ = nullptr;      // [gdp layer][24] fp32
     float* gdp_dt_bias_ = nullptr;    // [gdp layer][24] fp32
+    vision::Mmproj vision_mp_;
+    vision::PixtralCudaEncoder vision_enc_;
+    void* vision_arena_ = nullptr;
+    size_t vision_workspace_bytes_ = 0;
+    bool vision_open_ = false;
+    bool vision_requested_ = false;
 };
 
 }  // namespace basalt::models::nemochonk

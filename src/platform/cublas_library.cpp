@@ -29,6 +29,9 @@
       (cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k,                    \
        const float* alpha, const float* A, int lda, const float* B, int ldb, const float* beta, float* C, int ldc),       \
       (handle, transa, transb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc))                                             \
+    X(0, cublasSaxpy_v2,                                                                                                  \
+      (cublasHandle_t handle, int n, const float* alpha, const float* x, int incx, float* y, int incy),                   \
+      (handle, n, alpha, x, incx, y, incy))                                                                               \
     X(0, cublasGemmEx,                                                                                                    \
       (cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k, const void* alpha, \
        const void* A, cudaDataType Atype, int lda, const void* B, cudaDataType Btype, int ldb, const void* beta, void* C, \

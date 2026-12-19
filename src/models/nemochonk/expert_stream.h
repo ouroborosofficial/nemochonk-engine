@@ -109,6 +109,14 @@ public:
     uint64_t cold_ram_bytes() const;
     int slots_for_block(int block) const;
 
+    /// Temporarily releases the whole dynamic-LRU device allocation while keeping the static experts, cold-RAM
+    /// store, pinned ring and copy workers intact.  The cache contents are dropped (a cache is only a cache);
+    /// reclaim_dynamic() allocates the same bytes again.  The caller uses this only between decode work.
+    bool lend_dynamic(std::string& err);
+    bool reclaim_dynamic(std::string& err);
+    bool dynamic_lent() const;
+    uint64_t dynamic_bytes() const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -3,6 +3,7 @@
 #include "models/nemochonk/session.hpp"
 
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -690,6 +691,49 @@ model::Result NemoSession::prefill_chunk(const model::PrefillRequest& r) {
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
 
+    const bool has_images = r.images != nullptr && r.n_images > 0;
+    if ((r.images != nullptr) != (r.n_images > 0)) return {model::Status::Refused, "nemochonk: malformed image prefill"};
+    if (has_images) {
+        int64_t last_end = r.pos;
+        for (int k = 0; k < r.n_images; ++k) {
+            const model::PrefillImageSpan& sp = r.images[k];
+            if (sp.rows == nullptr || sp.n_rows <= 0 || sp.pos < r.pos || sp.pos < last_end ||
+                sp.pos + sp.n_rows > r.pos + r.n_tokens)
+                return {model::Status::Refused, "nemochonk: malformed image prefill span"};
+            last_end = sp.pos + sp.n_rows;
+        }
+    }
+    const int embd_width = m_.geo().n_embd;
+    auto image_row_at = [&](int64_t pos) -> const float* {
+        if (!has_images) return nullptr;
+        for (int k = 0; k < r.n_images; ++k) {
+            const model::PrefillImageSpan& sp = r.images[k];
+            if (pos >= sp.pos && pos < sp.pos + sp.n_rows)
+                return sp.rows + (size_t) (pos - sp.pos) * (size_t) embd_width;
+        }
+        return nullptr;
+    };
+    auto image_rows_for = [&](int64_t pos0, int count, std::vector<const float*>& out) -> const float* const* {
+        if (!has_images) return nullptr;
+        out.assign((size_t) count, nullptr);
+        bool any = false;
+        for (int t = 0; t < count; ++t) {
+            out[(size_t) t] = image_row_at(pos0 + t);
+            any = any || out[(size_t) t] != nullptr;
+        }
+        return any ? out.data() : nullptr;
+    };
+    auto forward_one = [&](int32_t token, int64_t pos, const float* row, bool need_head, std::string& one_err) {
+        if (row == nullptr) return forward_token(token, pos, need_head, one_err);
+        for (int c = 0; c < embd_width; ++c)
+            ((uint16_t*) embd_host_)[c] = basalt::kernels::bf16_from_f32(row[c]);
+        if (cudaMemcpyAsync(embd_row_, embd_host_, (size_t) embd_width * 2, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+            one_err = "the image embedding row upload failed";
+            return false;
+        }
+        return forward_embedding(embd_row_, pos, need_head, one_err);
+    };
+
     const bool can_batch = !kLogitsAll && !kSerialPrefill && m_.diag_dump().empty() &&
                            r.n_tokens >= 2 && m_.expert_stream() != nullptr && m_.expert_stream()->enabled();
     if (can_batch) {
@@ -705,17 +749,19 @@ model::Result NemoSession::prefill_chunk(const model::PrefillRequest& r) {
                 return (x >= 2 && x <= kPrefillMaxB) ? x : kPrefillMaxB;
             }();
             const int chunk_cap = std::min(pf_max_b_, kEnvB);
+            std::vector<const float*> rowbuf;
             int done = 0;
             while (done < r.n_tokens) {
                 if (r.stop && r.stop()) return {model::Status::Refused, "nemochonk: the prompt read was stopped"};
                 const int b = std::min(chunk_cap, r.n_tokens - done);
                 if (b == 1) {
-                    if (!forward_token(r.tokens[done], r.pos + done, false, err))
+                    if (!forward_one(r.tokens[done], r.pos + done, image_row_at(r.pos + done), false, err))
                         return {model::Status::Error, "nemochonk: " + err};
                     if (m_.mtp_ready() && !mtp_sync_prefill(r.tokens + done, x_final_, r.pos + done, 1, err))
                         return {model::Status::Error, "nemochonk: " + err};
                 } else {
-                    if (!prefill_batch_chunk(r.tokens + done, r.pos + done, b, r.beside, err))
+                    const float* const* embed_rows = image_rows_for(r.pos + done, b, rowbuf);
+                    if (!prefill_batch_chunk(r.tokens + done, r.pos + done, b, r.beside, err, embed_rows))
                         return {model::Status::Error, "nemochonk: " + err};
                 }
                 done += b;
@@ -728,7 +774,8 @@ model::Result NemoSession::prefill_chunk(const model::PrefillRequest& r) {
 
     for (int i = 0; i < r.n_tokens; ++i) {
         if (r.stop && r.stop()) return {model::Status::Refused, "nemochonk: the prompt read was stopped"};
-        if (!forward_token(r.tokens[i], r.pos + i, kLogitsAll, err)) return {model::Status::Error, "nemochonk: " + err};
+        if (!forward_one(r.tokens[i], r.pos + i, image_row_at(r.pos + i), kLogitsAll, err))
+            return {model::Status::Error, "nemochonk: " + err};
         if (m_.mtp_ready() && !mtp_sync_prefill(r.tokens + i, x_final_, r.pos + i, 1, err))
             return {model::Status::Error, "nemochonk: " + err};
         if (r.progress) r.progress(i + 1);

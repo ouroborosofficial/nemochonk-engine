@@ -26,6 +26,7 @@ struct TensorRef {
 struct Hparams {
     int image_size = 0, patch = 0, embd = 0, ffn = 0, layers = 0, heads = 0, merge = 0, proj = 0;
     int min_pixels = 0;   ///< smallest input area in pixels, when the file states one
+    int image_token = 0, image_break = 0, image_end = 0;   ///< a Pixtral file's prompt token ids
     float eps = 0.f;
     float rope_theta = 0.f;   ///< the rotary base, when the file states one (clip.vision.rope.freq_base)
     float mean[3] = {0, 0, 0}, std[3] = {1, 1, 1};
@@ -40,8 +41,10 @@ public:
 
     /// Reads the projector GGUF at `range` in place (a whole file, or the `vision/mmproj` section of a .basalt; mapped
     /// when the file system refuses unbuffered reads), parses the header and checks it is the `projector` type.  False
-    /// with `err` otherwise.
-    bool open(const core::FileRange& range, std::string& err, const char* projector = "qwen3vl_merger");
+    /// with `err` otherwise.  `prefer_mapping` chooses the file mapping first, for a tower whose weights stream from it
+    /// rather than being copied into committed memory.
+    bool open(const core::FileRange& range, std::string& err, const char* projector = "qwen3vl_merger",
+              bool prefer_mapping = false);
 
     /// Drops the file's bytes: tensor pointers are invalid afterwards, hp() stays.  For callers that copied the weights.
     void release();

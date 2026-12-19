@@ -62,7 +62,7 @@ public:
     model::TokenNames token_names() const override {
         // Mistral format: <s>/</s> bracket the conversation, [INST] opens a user turn, [/INST] closes it and opens
         // the reply; there are no role words at all
-        return {{"</s>"}, "[INST]", "", "", "", ""};
+        return {{"</s>"}, "[INST]", "[IMG]", "", "", ""};
     }
 };
 

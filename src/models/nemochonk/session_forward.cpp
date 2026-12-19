@@ -8,6 +8,7 @@
 #include "models/nemochonk/session.hpp"
 
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/model/beside.hpp"
 #include "basalt/log.hpp"
@@ -119,6 +120,30 @@ inline void proj_f32_in(const DevTensor* w, const float* x_f32, uint8_t* x_q8_1,
 bool NemoSession::forward_token(int32_t token, int64_t pos, bool need_head, std::string& err) {
     const Geometry& g = m_.geo();
     const int H = g.n_embd;
+    const TensorRef* embd = m_.pack().find("token_embd.weight");
+    if (embd == nullptr || embd->type != kTypeBf16 || embd->bytes != (uint64_t) g.n_vocab * H * 2) {
+        err = "token_embd.weight is not the resident-file BF16 [vocab,hidden] table the forward pass expects";
+        return false;
+    }
+    if (token < 0 || token >= g.n_vocab) {
+        err = "token id " + std::to_string(token) + " is outside the vocabulary";
+        return false;
+    }
+    const uint64_t row_bytes = (uint64_t) H * 2;
+    if (!platform::pread_all(m_.embd_fd(), embd_host_, row_bytes, embd->offset + (uint64_t) token * row_bytes)) {
+        err = "cannot read the embedding row of token " + std::to_string(token);
+        return false;
+    }
+    if (cudaMemcpyAsync(embd_row_, embd_host_, row_bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+        err = "the embedding row upload failed";
+        return false;
+    }
+    return forward_embedding(embd_row_, pos, need_head, err);
+}
+
+bool NemoSession::forward_embedding(const uint16_t* row, int64_t pos, bool need_head, std::string& err) {
+    const Geometry& g = m_.geo();
+    const int H = g.n_embd;
 
     static const bool kProf = []() {
         const char* v = std::getenv("BASALT_PROFILE");
@@ -145,26 +170,7 @@ bool NemoSession::forward_token(int32_t token, int64_t pos, bool need_head, std:
     };
     double t0 = prof_stamp();
 
-    // 1. Embedding row from token_embd.weight, replicated into the three wide-residual streams.
-    const TensorRef* embd = m_.pack().find("token_embd.weight");
-    if (embd == nullptr || embd->type != kTypeBf16 || embd->bytes != (uint64_t) g.n_vocab * H * 2) {
-        err = "token_embd.weight is not the resident-file BF16 [vocab,hidden] table the forward pass expects";
-        return false;
-    }
-    if (token < 0 || token >= g.n_vocab) {
-        err = "token id " + std::to_string(token) + " is outside the vocabulary";
-        return false;
-    }
-    const uint64_t row_bytes = (uint64_t) H * 2;
-    if (!platform::pread_all(m_.embd_fd(), embd_host_, row_bytes, embd->offset + (uint64_t) token * row_bytes)) {
-        err = "cannot read the embedding row of token " + std::to_string(token);
-        return false;
-    }
-    if (cudaMemcpyAsync(embd_row_, embd_host_, row_bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
-        err = "the embedding row upload failed";
-        return false;
-    }
-    nk::replicate_embedding(embd_row_, streams_, H, stream_);
+    nk::replicate_embedding(row, streams_, H, stream_);
     if (kProf) { double t1 = prof_stamp(); prof.embd += t1 - t0; t0 = t1; }
 
     const bool dumping = !m_.diag_dump().empty();
@@ -1043,7 +1049,8 @@ bool NemoSession::ensure_prefill_workspace(std::string& err) {
     return false;
 }
 
-bool NemoSession::prefill_batch_chunk(const int32_t* tokens, int64_t pos0, int B, bool paced, std::string& err) {
+bool NemoSession::prefill_batch_chunk(const int32_t* tokens, int64_t pos0, int B, bool paced, std::string& err,
+                                      const float* const* embed_rows) {
     const Geometry& g = m_.geo();
     const int H = g.n_embd;
     static const bool kPfProf = []() {
@@ -1073,7 +1080,13 @@ bool NemoSession::prefill_batch_chunk(const int32_t* tokens, int64_t pos0, int B
             err = "token id " + std::to_string(tokens[t]) + " is outside the vocabulary";
             return false;
         }
-        if (!platform::pread_all(m_.embd_fd(), embd_host + (size_t) t * H, (size_t) row_bytes,
+        uint16_t* dst = embd_host + (size_t) t * H;
+        if (embed_rows != nullptr && embed_rows[t] != nullptr) {
+            const float* src = embed_rows[t];
+            for (int c = 0; c < H; ++c) dst[c] = kernels::bf16_from_f32(src[c]);
+            continue;
+        }
+        if (!platform::pread_all(m_.embd_fd(), dst, (size_t) row_bytes,
                                  embd->offset + (uint64_t) tokens[t] * row_bytes)) {
             err = "cannot read embedding row of token " + std::to_string(tokens[t]);
             return false;
