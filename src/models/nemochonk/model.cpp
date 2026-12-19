@@ -43,6 +43,7 @@ NemoModel::NemoModel() = default;
 NemoModel::~NemoModel() {
     {
         core::OnDevice here(device_);
+        release_vision();
         for (auto& [name, t] : dev_) {
             if (t.ptr) cudaFree(t.ptr);
         }
@@ -72,6 +73,51 @@ NemoModel::~NemoModel() {
     if (embd_fd_ >= 0) platform::close_fd(embd_fd_);
     if (experts_fd_ >= 0) platform::close_fd(experts_fd_);
     if (mtp_fd_ >= 0) platform::close_fd(mtp_fd_);
+}
+
+bool NemoModel::open_vision(std::string& err) {
+    if (vision_open_) return true;
+    if (pack_.vision.empty()) {
+        err = "the pack has no vision/mmproj section";
+        return false;
+    }
+    if (!vision_mp_.open(pack_.vision, err, vision::kPixtralProjector, true)) return false;
+    const vision::Hparams& h = vision_mp_.hp();
+    if (h.proj != pack_.geo.n_embd || h.image_token <= 0 || h.image_break <= 0 || h.image_end <= 0) {
+        err = "the Pixtral projector does not match the text model";
+        vision_mp_.release();
+        return false;
+    }
+    if (!vision_enc_.open(vision_mp_, err) || !vision_enc_.create(err)) {
+        vision_mp_.release();
+        return false;
+    }
+    vision_workspace_bytes_ = vision_enc_.arena_bytes(vision::pixtral_max_visual(h));
+    vision_open_ = true;
+    return true;
+}
+
+bool NemoModel::attach_vision(std::string& err) {
+    if (!open_vision(err)) return false;
+    if (vision_arena_ != nullptr) return true;
+    const cudaError_t e = cudaMalloc(&vision_arena_, vision_workspace_bytes_);
+    if (e != cudaSuccess) {
+        err = std::string("cudaMalloc the Pixtral encoder arena: ") + cudaGetErrorString(e);
+        return false;
+    }
+    if (!vision_enc_.attach(vision_arena_, vision_workspace_bytes_, vision::pixtral_max_visual(vision_mp_.hp()), err)) {
+        cudaFree(vision_arena_);
+        vision_arena_ = nullptr;
+        return false;
+    }
+    return true;
+}
+
+void NemoModel::release_vision() {
+    if (vision_arena_ == nullptr) return;
+    vision_enc_.detach();
+    cudaFree(vision_arena_);
+    vision_arena_ = nullptr;
 }
 
 const DevTensor* NemoModel::tensor(const std::string& name) const {
@@ -629,6 +675,7 @@ model::Result NemoModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     tiers_ = req;
     gpus_ = req.gpus;
     spec_ = req.spec >= 2 ? std::min(req.spec, 8) : 0;
+    vision_requested_ = req.vision;
     if (!load(reads, err)) return {model::Status::Error, "nemochonk: " + err};
 
     // the context: the requested one capped by the trained length; size across all concurrent sessions

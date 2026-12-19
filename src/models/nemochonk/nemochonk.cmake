@@ -35,6 +35,7 @@ add_library(model_nemochonk STATIC
     src/models/nemochonk/session.cpp
     src/models/nemochonk/session_forward.cpp
     src/models/nemochonk/session_mtp.cpp
+    src/models/nemochonk/session_vision.cpp
 )
 target_include_directories(model_nemochonk
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -49,6 +50,7 @@ target_link_libraries(model_nemochonk PUBLIC
     kernels_cpu
     mmq
     core
+    vision_cuda
     ${_gpu_runtime_target}
 )
 

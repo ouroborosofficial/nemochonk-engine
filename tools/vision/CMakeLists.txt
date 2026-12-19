@@ -48,6 +48,8 @@ add_library(vision_core STATIC
   ${VISION_ROOT}/src/vision/mmproj.cpp
   ${VISION_ROOT}/src/vision/cpu_pool.cpp
   ${VISION_ROOT}/src/vision/encoder_cpu.cpp
+  ${VISION_ROOT}/src/vision/pixtral.cpp
+  ${VISION_ROOT}/src/vision/pixtral_cpu.cpp
   ${VISION_ROOT}/src/vision/gemm_cpu.cpp
   ${VISION_ROOT}/src/vision/gemm_cpu_avx512.cpp)
 target_include_directories(vision_core PUBLIC ${VISION_ROOT}/include PRIVATE ${VISION_ROOT}/src/vision)
@@ -79,6 +81,8 @@ target_link_libraries(vision_core PUBLIC model_file platform Threads::Threads)
 add_library(vision_cuda STATIC
   ${VISION_ROOT}/src/vision/encoder_cuda.cu
   ${VISION_ROOT}/src/vision/encoder_region.cpp
+  ${VISION_ROOT}/src/vision/pixtral_cuda.cu
+  ${VISION_ROOT}/src/vision/pixtral_kernels.cu
   ${VISION_ROOT}/src/vision/vision_kernels.cu)
 target_include_directories(vision_cuda PUBLIC ${VISION_ROOT}/include ${VISION_ROOT}/src/vision)
 # the root project has made cublas_library already; on its own this configuration makes it here
@@ -117,4 +121,8 @@ if(BUILD_TESTING)
   add_executable(pool_encoder_parity ${VISION_ROOT}/tests/vision/pool_encoder_parity.cpp)
   target_link_libraries(pool_encoder_parity PRIVATE vision_cuda)
   target_include_directories(pool_encoder_parity PRIVATE ${VISION_ROOT}/src/vision)
+  # the production Pixtral/NemoChonk tower: the streaming CUDA encoder against the CPU reference on the pack's own weights
+  add_executable(pixtral_encoder_parity ${VISION_ROOT}/tests/vision/pixtral_encoder_parity.cpp)
+  target_link_libraries(pixtral_encoder_parity PRIVATE vision_cuda)
+  target_include_directories(pixtral_encoder_parity PRIVATE ${VISION_ROOT}/src/vision)
 endif()
