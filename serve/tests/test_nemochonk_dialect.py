@@ -266,6 +266,46 @@ class PreV11WireForm(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0].call.arguments, {"pattern": "y"})
 
+    def test_repeated_entries_without_commas_truncated(self):
+        # the engine grammar joins repetitions with whitespace alone, and the model does repeat them; every
+        # completed entry is a call, the array never closing or parting its entries changes nothing
+        entry = '{"name": "search_files", "arguments": {"pattern": "*.log", "path": "/var"}}'
+        events, _ = parse([MARK_CALLS + "[" + entry + " " + entry + " " + entry])
+        calls = [e for e in events if e.kind == "tool_call"]
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0].call.arguments, {"pattern": "*.log", "path": "/var"})
+
+    def test_repeated_entries_with_commas_truncated(self):
+        entry = '{"name": "a", "arguments": {"x": 1}}'
+        events, _ = parse([MARK_CALLS + "[" + entry + "," + entry + ","])
+        calls = [e for e in events if e.kind == "tool_call"]
+        self.assertEqual(len(calls), 2)
+
+    def test_completed_entry_survives_degenerate_tail(self):
+        # the live failure of 2026-12-19: the array closed whole, then the model wrote the calls mark and the
+        # tool's name over and over; the completed call must stand and the tail reads as the answer's text
+        wire = (MARK_CALLS + '[{"name": "search_files", "arguments": {"pattern": "*.log"}}]'
+                + MARK_CALLS + "search_files")
+        events, _ = parse([wire])
+        calls = [e for e in events if e.kind == "tool_call"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].call.name, "search_files")
+
+    def test_truncated_first_entry_is_closed_out(self):
+        events, _ = parse([MARK_CALLS + '[{"name": "search_files", "arguments": {"pattern": "*.lo'])
+        calls = [e for e in events if e.kind == "tool_call"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].call.arguments, {"pattern": "*.lo"})
+
+    def test_a_broken_dangling_key_is_amputated_not_fatal(self):
+        # a corruption inside the entry's last key (the live single-quote slip) never closes its string; the
+        # finish-time close drops the dangling piece and the complete prefix of the arguments still ships
+        wire = MARK_CALLS + '[{"name": "search_files", "arguments": {"pattern": "*.log", "path\': \'/var\'}}]'
+        events, _ = parse([wire])
+        calls = [e for e in events if e.kind == "tool_call"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].call.arguments, {"pattern": "*.log"})
+
 
 if __name__ == "__main__":
     unittest.main()

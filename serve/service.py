@@ -358,6 +358,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 if one_call and any(ev.kind == "tool_call" for ev in evs):
                                     finish = "stop"         # no second call after a forced one
                                     break
+                                if any(ev.kind == "tool_end" for ev in evs):
+                                    finish = "stop"         # the dialect closed the turn's calls: the format writes
+                                    break                   # nothing after them but the end of the turn
                                 if phase_thinking and not phase_stopped and soft is not None \
                                         and parser.state != "reasoning" and not parser.buf and not detok.pending():
                                     soft.set()      # the tag closed the thinking: the next pass answers

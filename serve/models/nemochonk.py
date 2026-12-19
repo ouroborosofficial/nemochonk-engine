@@ -52,6 +52,22 @@ MARK_ARGS = "\U000F1401"
 PINNED_MARKS = {TOOL_CALLS: MARK_CALLS, TOOL_ARGS: MARK_ARGS}
 MARK_TEXT = {MARK_CALLS: TOOL_CALLS, MARK_ARGS: TOOL_ARGS}
 
+# debug: NEMOCHONK_PARSER_TRACE=<path> writes every delta the reply parser is fed and every event it emits,
+# the ground truth of the model's wire form (the control-token marks spelled out) for the tool-call pipeline
+import os as _os
+
+_TRACE = _os.environ.get("NEMOCHONK_PARSER_TRACE")
+
+
+def _trace(parser, what: str, text: str) -> None:
+    try:
+        spelled = text.replace(MARK_CALLS, "<MARK_CALLS>").replace(MARK_ARGS, "<MARK_ARGS>")
+        with open(_TRACE, "a", encoding="utf-8") as f:
+            f.write(f"{id(parser):x} {what} {parser.state}/{getattr(parser, 'sub', '-')}"
+                    f"{' arr' if getattr(parser, 'arr_mode', False) else ''} {spelled!r}\n")
+    except Exception:
+        pass
+
 
 def _json(value) -> str:
     return json.dumps(value, ensure_ascii=False)
@@ -170,6 +186,67 @@ def _unmark(text: str) -> str:
     return text
 
 
+def _arr_scan(text: str):
+    """Scan the array text of the pre-v11 wire form (leading `[`): the complete top-level entry objects as (start,
+    end) spans, the index the array's own `]` closed at (-1 while it is open), and the start of the entry object
+    still open at the end (-1 when none). Strings and escapes are honored strictly (only `"` quotes); a malformed
+    entry simply never completes, its text left for the finish-time salvage. Entries need no separators: the engine
+    grammar joins repetitions with whitespace alone, and each object is read on its own."""
+    spans: list[tuple[int, int]] = []
+    depth = 0
+    in_str = False
+    esc = False
+    start = -1
+    closed_at = -1
+    for i, c in enumerate(text):
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if c == '"':
+            in_str = True
+        elif c in "[{":
+            depth += 1
+            if depth == 2 and c == "{" and start < 0:
+                start = i
+        elif c in "]}":
+            if depth == 2 and c == "}" and start >= 0:
+                spans.append((start, i + 1))
+                start = -1
+            depth -= 1
+            if depth == 0:
+                closed_at = i
+                break
+    return spans, closed_at, start
+
+
+def _arr_entry_call(text: str) -> "ToolCall | None":
+    """One array entry object of the pre-v11 wire form as a ToolCall: `{"name":..., "arguments":...}`, the
+    arguments an object (a string holding json is read too); None when the object parses to nothing callable."""
+    try:
+        entry = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(entry, dict) or ("name" not in entry and "arguments" not in entry):
+        return None
+    ename = entry.get("name")
+    eargs = entry.get("arguments")
+    if eargs is None:
+        eargs = {}
+    elif isinstance(eargs, str):
+        try:
+            eargs = json.loads(eargs) if eargs.strip() else {}
+        except ValueError:
+            eargs = {}
+    if not isinstance(eargs, dict):
+        eargs = {}
+    return ToolCall(name=ename if isinstance(ename, str) else "", arguments=eargs)
+
+
 class NemoChonkParser:
     """Incremental parser of the v15 reply: an optional `[THINK]` block of reasoning, the answer's text, and
     `[TOOL_CALLS]name[ARGS]json` calls, one after another. `state` is "between" (the reply or a call may still
@@ -204,6 +281,7 @@ class NemoChonkParser:
         self.call = None
         self.arr_mode = False           # pre-v11 wire form: `[{"name":..., "arguments":...}]` after the marker
         self.arr_done = False
+        self.arr_pos = 0                # entries of the array already emitted
 
     def _malformed(self, out: list, head: str) -> None:
         """A call shape the format never writes: the markup read so far is the answer's text, as written."""
@@ -300,6 +378,28 @@ class NemoChonkParser:
         # sub == "args": the JSON value streams until it closes whole
         self.raw += self.buf
         self.buf = ""
+        if self.arr_mode and self.raw[:1] == "[":
+            # the array wire form: every entry object is a call of its own, emitted the moment its `}` closes -
+            # the array itself may repeat entries (the engine grammar joins them with whitespace, no commas),
+            # close late or never, or break mid-entry; none of that may hold a completed entry back or eat it.
+            spans, closed_at, _pending = _arr_scan(self.raw)
+            if len(spans) > self.arr_pos:
+                for start, end in spans[self.arr_pos:]:
+                    c = _arr_entry_call(self.raw[start:end])
+                    if c is not None:
+                        out.append(Event("tool_call", call=c))
+                self.arr_pos = len(spans)
+                return True
+            if closed_at >= 0:
+                # the array closed with no new entry: the turn's calls are complete (the wire form writes exactly
+                # one array of them before `</s>`), and whatever followed is the answer's text or degeneration
+                self.buf = self.raw[closed_at + 1:] + self.buf
+                self.raw, self.arr_mode = "", False
+                self.state = "content"
+                self.call = None
+                out.append(Event("tool_end"))
+                return True
+            return False
         self.json.feed(self.raw[self.fed:])
         self.fed = len(self.raw)
         if self.json.state == "bad":
@@ -358,6 +458,8 @@ class NemoChonkParser:
 
     # ------------------------------------------------------------------ interface
     def feed(self, delta: str) -> list[Event]:
+        if _TRACE:
+            _trace(self, "feed", delta)
         self.buf += delta
         out: list[Event] = []
         while True:
@@ -370,15 +472,42 @@ class NemoChonkParser:
             else:
                 more = self._text(out)
             if not more:
+                if _TRACE and out:
+                    _trace(self, "events", "|".join(f"{e.kind}:{(e.text or '')[:40]!r}call={e.call.name if e.call else None}" for e in out))
                 return out
 
     def finish(self) -> list[Event]:
         """End of generation: flush what is held. A call cut off mid-way is no call: the arguments it streamed are
         closed into valid JSON where they can be, and the markup of one that never went anywhere is text."""
+        if _TRACE:
+            _trace(self, "finish", self.buf + ("|raw:" + self.raw[-80:] if getattr(self, "raw", "") else ""))
         out: list[Event] = []
         if self.state == "call":
             if self.sub == "name":
                 self._content(out, TOOL_CALLS + self.buf)
+            elif self.arr_mode and self.raw[:1] == "[":
+                # the array wire form cut off by the generation's end: entries complete but never emitted yet
+                # (the array around them never closed) still go out, and the entry object left open is closed
+                # where its json allows, the way a truncated canonical call's arguments are.
+                self.raw += self.buf
+                spans, _closed_at, pending = _arr_scan(self.raw)
+                emitted = False
+                for start, end in spans[self.arr_pos:]:
+                    c = _arr_entry_call(self.raw[start:end])
+                    if c is not None:
+                        out.append(Event("tool_call", call=c))
+                        emitted = True
+                if pending >= 0 and not emitted:
+                    fragment = self.raw[pending:]
+                    probe = frontend.JsonPrefix()
+                    probe.feed(fragment)
+                    if probe.safe and probe.closer:
+                        c = _arr_entry_call(fragment[:probe.safe] + probe.closer)
+                        if c is not None:
+                            out.append(Event("tool_call", call=c))
+                            emitted = True
+                if not emitted and not spans:
+                    self._content(out, TOOL_CALLS + self.raw)
             else:
                 self.raw += self.buf
                 whole = self.json.state == "end"
