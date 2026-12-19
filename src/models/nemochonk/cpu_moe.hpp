@@ -65,6 +65,13 @@ public:
                    int B, int n_in, int n_ff, float clamp);
 
 private:
+    // run_mu_ serializes the public entry points: the batch state (bjobs_, out_sum_, latents, sizes) is published to
+    // shared members and read back by the workers across all of a batch's phases, so two callers in flight at once
+    // (a prompt chunk reading beside the decode windows is the first one) tear each other's jobs — the workers then
+    // dequantize through garbage blob pointers and the process dies. One batch is short, so the mutex costs nothing
+    // solo and little enough beside; the workers never take it, so the spin waits inside cannot deadlock.
+    std::mutex run_mu_;
+
     static constexpr int kMaxJobs = 16;
     static constexpr int kMaxBatchTok = CpuBatchExpertJob::kMaxTok;
     static constexpr int kMaxBatchJobs = 256;

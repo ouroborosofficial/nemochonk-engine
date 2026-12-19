@@ -329,6 +329,7 @@ bool NemoCpuMoePool::run(int gu_type, int d_type,
                          const CpuExpertJob* jobs, int n_jobs,
                          const float* latent, float* out_sum,
                          int n_in, int n_ff, float clamp) {
+    std::lock_guard<std::mutex> run_lk(run_mu_);
     if (n_jobs <= 0) return true;
     if (n_jobs > kMaxJobs || n_in > kMaxIn || n_ff > kMaxFF || (n_ff % kUpTile) != 0) return false;
     if (kernels::cpu::exl3_supported(gu_type) && gu_type == d_type) {
@@ -728,6 +729,7 @@ bool NemoCpuMoePool::run_batch(int gu_type, int d_type,
                                const CpuBatchExpertJob* jobs, int n_jobs,
                                const float* latents, float* out_sum,
                                int B, int n_in, int n_ff, float clamp) {
+    std::lock_guard<std::mutex> run_lk(run_mu_);
     if (n_jobs <= 0) {
         std::memset(out_sum, 0, (size_t) B * (size_t) n_in * sizeof(float));
         return true;

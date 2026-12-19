@@ -589,6 +589,12 @@ LONG WINAPI on_win_exception(EXCEPTION_POINTERS* ep) noexcept {
         b.put_hex((uint32_t) r->ExceptionCode, 8);
         b.puts(") at ");
         b.put_hex((uintptr_t) r->ExceptionAddress);
+        if (HMODULE hm = GetModuleHandleA(nullptr)) {
+            b.puts(" rva=");
+            b.put_hex((uintptr_t) r->ExceptionAddress - (uintptr_t) hm);
+            b.puts(" base=");
+            b.put_hex((uintptr_t) hm);
+        }
         if ((r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || r->ExceptionCode == EXCEPTION_IN_PAGE_ERROR) &&
             r->NumberParameters >= 2) {
             const ULONG_PTR op = r->ExceptionInformation[0];
