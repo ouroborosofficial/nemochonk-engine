@@ -290,6 +290,30 @@ class NemoChonkParser:
         self.state = "content"
         self.call = None
 
+    def _arr_flush(self, out: list) -> bool:
+        """The array wire form's salvage: every entry object complete but never emitted yet still goes out, and the
+        entry left open is closed where its json allows (a dangling key or value is amputated, the way a truncated
+        canonical call's arguments are). True when anything was emitted."""
+        spans, _closed_at, pending = _arr_scan(self.raw)
+        emitted = False
+        if len(spans) > self.arr_pos:
+            for start, end in spans[self.arr_pos:]:
+                c = _arr_entry_call(self.raw[start:end])
+                if c is not None:
+                    out.append(Event("tool_call", call=c))
+                    emitted = True
+            self.arr_pos = len(spans)
+        if pending >= 0:
+            fragment = self.raw[pending:]
+            probe = frontend.JsonPrefix()
+            probe.feed(fragment)
+            if probe.safe and probe.closer:
+                c = _arr_entry_call(fragment[:probe.safe] + probe.closer)
+                if c is not None:
+                    out.append(Event("tool_call", call=c))
+                    emitted = True
+        return emitted
+
     # ------------------------------------------------------------------ text outside a call
     def _between(self, out: list) -> bool:
         buf = self.buf
@@ -382,6 +406,20 @@ class NemoChonkParser:
             # the array wire form: every entry object is a call of its own, emitted the moment its `}` closes -
             # the array itself may repeat entries (the engine grammar joins them with whitespace, no commas),
             # close late or never, or break mid-entry; none of that may hold a completed entry back or eat it.
+            mark = self.raw.find(MARK_CALLS)
+            if mark >= 0:
+                # a calls mark inside an unclosed array is never the format's: the model broke out of its json
+                # (the live single-quote slip: a key's closing quote never comes, the string swallows the array's
+                # end) and degenerated. The array is done for: what it holds is salvaged like at the turn's end,
+                # and tool_end stops the generation before the degenerate tail burns the budget.
+                self.raw = self.raw[:mark]
+                self._arr_flush(out)
+                self.buf = ""
+                self.raw, self.arr_mode = "", False
+                self.state = "content"
+                self.call = None
+                out.append(Event("tool_end"))
+                return True
             spans, closed_at, _pending = _arr_scan(self.raw)
             if len(spans) > self.arr_pos:
                 for start, end in spans[self.arr_pos:]:
@@ -486,27 +524,11 @@ class NemoChonkParser:
             if self.sub == "name":
                 self._content(out, TOOL_CALLS + self.buf)
             elif self.arr_mode and self.raw[:1] == "[":
-                # the array wire form cut off by the generation's end: entries complete but never emitted yet
-                # (the array around them never closed) still go out, and the entry object left open is closed
-                # where its json allows, the way a truncated canonical call's arguments are.
+                # the array wire form cut off by the generation's end: what it holds is salvaged - entries complete
+                # but never emitted still go out, the entry left open is closed where its json allows
                 self.raw += self.buf
-                spans, _closed_at, pending = _arr_scan(self.raw)
-                emitted = False
-                for start, end in spans[self.arr_pos:]:
-                    c = _arr_entry_call(self.raw[start:end])
-                    if c is not None:
-                        out.append(Event("tool_call", call=c))
-                        emitted = True
-                if pending >= 0 and not emitted:
-                    fragment = self.raw[pending:]
-                    probe = frontend.JsonPrefix()
-                    probe.feed(fragment)
-                    if probe.safe and probe.closer:
-                        c = _arr_entry_call(fragment[:probe.safe] + probe.closer)
-                        if c is not None:
-                            out.append(Event("tool_call", call=c))
-                            emitted = True
-                if not emitted and not spans:
+                spans, _closed_at, _pending = _arr_scan(self.raw)
+                if not self._arr_flush(out) and not spans:
                     self._content(out, TOOL_CALLS + self.raw)
             else:
                 self.raw += self.buf
