@@ -59,6 +59,24 @@ static void test_object() {
     CHECK(any && ok(any, R"({"x":[1,{"y":null}]})"));
 }
 
+static void test_additional_key_cap() {
+    // Additional keys are length-capped so a literal-boundary slip terminates instead of absorbing the
+    // rest of the generation into one endless string; realistic keys still write, values stay unbounded.
+    auto g = build(R"({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":true})");
+    CHECK(g);
+    if (!g) return;
+    auto keyed = [&](int n) {
+        return std::string(R"({"path":"/a","content":"x",")") + std::string(n, 'k') + R"(":1})";
+    };
+    CHECK(ok(g, keyed(30)));                                        // realistic additional keys write
+    CHECK(ok(g, keyed(49)));                                        // the first-char-divergence boundary
+    CHECK(!ok(g, keyed(50)));
+    CHECK(!pre(g, keyed(200)));                                     // the absorbing trap is dead
+    CHECK(ok(g, R"({"path":"/a","content":"x","path'":1})"));       // the corruption shape stays finite valid json
+    std::string bigval = std::string(R"({"path":"/a","content":")") + std::string(300, 'v') + R"("})";
+    CHECK(ok(g, bigval));                                           // string values are not capped
+}
+
 static void test_array_nested() {
     auto a = build(R"({"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":3})");
     CHECK(a && ok(a, "[1]") && ok(a, "[1,2,3]") && !ok(a, "[]") && !pre(a, "[1,2,3,4") && !pre(a, "[\"x\""));
@@ -868,6 +886,7 @@ int run_grammar_schema_test() {
     test_scalars();
     test_enum_const();
     test_object();
+    test_additional_key_cap();
     test_array_nested();
     test_ref();
     test_tools();
