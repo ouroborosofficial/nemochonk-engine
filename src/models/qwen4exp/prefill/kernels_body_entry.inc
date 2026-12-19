@@ -104,6 +104,11 @@ void gr_up_mix_q(const float* lo, int8_t* lq, float* ls, const int8_t* wq, const
 void gr_up_mix_f8(const float* lo, uint8_t* lq, float* ls, const uint8_t* wq, const uint16_t* ws, const uint16_t* R,
                   const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T,
                   void* stream) {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 89
+    basalt::log::error("basalt", "gr_up_mix_f8: this build's CUDA arch lacks the FP8 tensor-core mma (sm_89+) the "
+                                 "hyper-connection up product multiplies with; no fallback exists");
+    std::exit(1);
+#endif
     gr_up_mix_q_t<true>(lo, (int8_t*) lq, ls, (const int8_t*) wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream);
 }
 template <bool F8>
