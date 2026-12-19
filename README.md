@@ -4,42 +4,58 @@ A high-performance local inference engine and asymmetric imatrix quantization to
 
 Designed to run a **95B-parameter hybrid Gated-DeltaNet (GDP) + SparseMQA (DSA) + 512-expert Latent MoE + Native 1-Layer Repeated MTP** model at **full 262,144 context** on a single **16 GB consumer GPU + 64 GB host RAM**, with zero NVMe streaming during decode.
 
-> **Status:** Exp 0–7 complete. Full held-out quality & long-context needle reports, and multi-architecture (Ampere / Ada / Hopper / Blackwell) CMake unlocking are actively in progress and this README will be updated as each finishes.
+> **Status:** Exp 0–7 complete, **EXL3-experts migration validated** (GSM8K **98.0%**, decode parity at ~143 tok/s) and the max-running slot lottery fixed. Multi-architecture (Ampere / Ada / Hopper / Blackwell) CMake unlocking is actively in progress.
 
 ---
 
 ## Current Verified Performance
 
-Measured on an **NVIDIA RTX 5080 (16 GB VRAM, `789.5 GB/s` D2D)** + **AMD Ryzen 9 9950X3D (16 cores, 96 MiB 3D V-Cache, 64 GB DDR5)** using the quantized pack **`nemochonk-q3k2k-q8d.basalt` (45.72 GB)**, resident `--serve`, **262,144 context**, `--kv q4`, zero-NVMe:
+Measured on an **NVIDIA RTX 5080 (16 GB VRAM, `789.5 GB/s` D2D)** + **AMD Ryzen 9 9950X3D (16 cores, 96 MiB 3D V-Cache, 64 GB DDR5)**, resident `--serve`, **262,144 context**, `--kv q4`, zero-NVMe. Solo-decode rows are the median of 6×128-token samples against the resident engine; both published packs measure within noise of each other:
 
-| Workload | Baseline (Exp 0) | Current (Exp 6) | Speedup | Notes |
+| Workload | Baseline (Exp 0) | Current | Speedup | Notes |
 |---|---:|---:|---:|---|
-| **Solo Decode — Code** (`--spec 8`, default) | `55.66 tok/s` | **`131.94 tok/s`** *(peak `145.63`)* | **`2.37×`** | Native 1-layer repeated MTP (`81.2%` draft accept, `7.58 ms/tok`) |
+| **Solo Decode — Code** (`--spec 8`, default) | `55.66 tok/s` | **`140.6 tok/s`** q3k2k / **`~143 tok/s`** EXL3 | **`2.53×`** | Native 1-layer repeated MTP (`81.2%` draft accept) |
 | **Solo Decode — Prose** (`--spec 8`, default) | `55.66 tok/s` | **`94.45 tok/s`** *(peak `104.73`)* | **`1.70×`** | Native MTP (`65.0%` draft accept, `10.59 ms/tok`) |
-| **Solo Decode — Non-Spec** (`--spec 0`) | `55.66 tok/s` | **`77.24–77.86 tok/s`** | **`1.40×`** | Hybrid GPU + AVX-512 CCD0 zero-PCIe MoE (`cv=0.27%`) |
+| **Solo Decode — Non-Spec** (`--spec 0`) | `55.66 tok/s` | **`80.3 tok/s`** | **`1.44×`** | Hybrid GPU + AVX-512 CCD0 zero-PCIe MoE |
 | **Batched Prefill — 1,024 tok** | `~75.8 tok/s` | **`1,712.7 tok/s`** | **`22.6×`** | Chunked (`B<=64`) INT8 Tensor-Core `mmq` + hit-first batched MoE |
 | **Batched Prefill — 4,096 tok** | `~75.8 tok/s` | **`1,274.0 tok/s`** | **`16.8×`** | Exact 32/32 greedy parity vs serial prefill |
 | **Concurrent Decode (`--max-running 2`)** | `43.20 agg tok/s` | **`78.58 agg tok/s`** | **1.82×** | True batched multi-session `decode_batch`: one dense-weight + LM-head read across all rows of all sessions (bitwise-identical to solo, greedy) |
-| **Concurrent Decode (`--max-running 4`)** | `43.20 agg tok/s` | **`86.15 agg tok/s`** | **1.99×** | Same batched path; batch capacity widened to 32 rows (Exp 7b) so 4-slot groups with full speculative windows batch instead of falling back |
+| **Concurrent Decode (`--max-running 4`)** | `43.20 agg tok/s` | **`~160 agg tok/s`** | **~3.7×** | Post slot-lottery fix: uniform 37–45 tok/s per slot in real serving (see note below) |
+
+> **Slot-lottery fix (2026-12-19):** session CUDA streams are now created non-blocking with high priority. Before the fix, roughly one in four requests at `--max-running 4` decoded at a third of the speed — a WDDM hardware-channel pathology in which one session's legacy-synchronizing stream serialized behind the expert-streaming bulk DMA (Nsight Systems: every kernel on the cursed stream inflated 10–200× while the GPU sat 98% busy). Real-world decode is now uniform across slots; serving at full 262K context wants `--vram-reserve-mib 2048` so the expert cache doesn't crowd the OS/WDDM reserve.
 
 Full experiment-by-experiment A/B history is tracked in [`docs/nemochonk/ledger.jsonl`](docs/nemochonk/ledger.jsonl).
 
 ---
 
-## Quantization Architecture (`nemochonk-q3k2k-q8d.basalt`)
+## Quantization Architecture
 
-To fit the 95B-A7B model cleanly into 16 GB VRAM + 64 GB RAM with minimal perplexity loss and zero SSD paging:
+To fit the 95B-A7B model cleanly into 16 GB VRAM + 64 GB RAM with minimal perplexity loss and zero SSD paging. Two expert quantizations are published — **`nemochonk-exl3-experts.basalt` is the recommended pack** (better quality at smaller size); `nemochonk-q3k2k-q8d.basalt` remains as the original release:
 
-| Component | Quantization | Size | Residency |
-|---|---|---:|---|
-| **Dense trunk (40 blocks: GDP, DSA, shared FFN, router, norms, LM head)** | `Q8_0` | `4.20 GiB` | 100% resident in VRAM |
-| **Routed MoE experts (28 layers × 512 experts, non-gated latent `768→4096→768`)** | Asymmetric imatrix **`Q3_K` up + `Q2_K` down** | `36.80 GiB` | Zero-NVMe split: popularity-ranked static VRAM + dynamic-LRU VRAM + pinned direct-DMA cold RAM |
-| **MTP drafter dense layer (25 compacted tensors)** | `Q8_0` | `81.9 MiB` | 100% resident in VRAM |
-| **MTP drafter routed experts (512 experts)** | Lossless **`MXFP4`** | `1.59 GiB` | Pinned host RAM + **160-slot dynamic-LRU VRAM cache** (`~510 MiB`) |
-| **KV & Indexer caches (8 DSA layers, 262K context)** | `--kv q4` (`fp8_ds_mla` / Q4) | — | 100% resident in VRAM (default) |
-| **Total pack size** | — | **`45.72 GB`** | Down from `63.32 GB` lossless `nemochonk.basalt` |
+| Component | EXL3 pack (recommended) | q3k2k pack (original) | Residency |
+|---|---|---|---|
+| **Dense trunk (40 blocks: GDP, DSA, shared FFN, router, norms, LM head)** | `Q8_0` — `4.20 GiB` | `Q8_0` — `4.20 GiB` | 100% resident in VRAM |
+| **Routed MoE experts (28 layers × 512 experts, non-gated latent `768→4096→768`)** | **EXL3 3.12bpw (type 166, K=3 relu²)** — `36.18 GiB` | Asymmetric imatrix `Q3_K` up + `Q2_K` down — `36.80 GiB` | Zero-NVMe split: popularity-ranked static VRAM + dynamic-LRU VRAM + pinned direct-DMA cold RAM |
+| **MTP drafter dense layer (25 compacted tensors)** | `Q8_0` — `81.9 MiB` | `Q8_0` — `81.9 MiB` | 100% resident in VRAM |
+| **MTP drafter routed experts (512 experts)** | Lossless `MXFP4` — `1.59 GiB` | Lossless `MXFP4` — `1.59 GiB` | Pinned host RAM + **160-slot dynamic-LRU VRAM cache** (`~510 MiB`) |
+| **KV & Indexer caches (8 DSA layers, 262K context)** | `--kv q4` | `--kv q4` | 100% resident in VRAM (default) |
+| **Total pack size** | **`42.05 GiB`** | **`45.72 GB`** | Down from `63.32 GB` lossless `nemochonk.basalt` |
 
-> **Weights — download the prebuilt pack from Hugging Face: [ouroborosofficial/nemochonk-nano-95b](https://huggingface.co/ouroborosofficial/nemochonk-nano-95b)** — `nemochonk-q3k2k-q8d.basalt` (45.72 GB). The pack exceeds GitHub's 100 MB file limit and is not stored in git. All quantization, imatrix calibration, popularity profiling, and `.basalt` packing scripts are included under [`tools/nemochonk/`](tools/nemochonk/) so you can also reproduce the exact pack from upstream safetensors.
+### Quantization quality — measured, not vibes
+
+Weight-space error (relative L2 vs the lossless reference) on the routed experts, and task-level evals on the live server (greedy):
+
+| measure | q3k2k pack | EXL3 pack |
+|---|---:|---:|
+| expert up-projection rel-L2 | `0.148–0.149` (Q3_K) | **`0.141–0.145`** |
+| expert down-projection rel-L2 | `0.307–0.338` (Q2_K) | **`0.158–0.209`** — the Q2_K down-projection was the quality killer; EXL3 halves its error |
+| **GSM8K** (n=200) | `95.0%` | **`98.0%`** |
+| **HumanEval pass@1** (n=164) | `90.9%` | statistical parity (`~90%`, run-to-run noise analysis in [`docs/nemochonk/QUALITY.md`](docs/nemochonk/QUALITY.md)) |
+| solo decode, code | `140.6 tok/s` | `~143 tok/s` — parity within noise |
+
+The EXL3 experts run on custom CUDA kernels ported into every execution shape — decode batch, grouped prefill, speculative verify, and the AVX-512 CPU-hybrid cold-expert path — all parity-validated at rel `~2.5e-7` against real blobs ([`tests/kernels/exl3_relu2_parity.cpp`](tests/kernels/exl3_relu2_parity.cpp)).
+
+> **Weights — download the prebuilt packs from Hugging Face: [ouroborosofficial/nemochonk-nano-95b](https://huggingface.co/ouroborosofficial/nemochonk-nano-95b)** — `nemochonk-exl3-experts.basalt` (42.05 GiB, recommended) or `nemochonk-q3k2k-q8d.basalt` (45.72 GB). The packs exceed GitHub's 100 MB file limit and are not stored in git. All quantization, imatrix calibration, popularity profiling, and `.basalt` packing scripts are included under [`tools/nemochonk/`](tools/nemochonk/) so you can also reproduce the exact packs from upstream safetensors.
 
 ### Reproducing the Quantized Pack
 
@@ -82,14 +98,14 @@ NemoChonk's own CUDA & CPU implementation is designed to be **hardware-adaptive*
 
 ## Quickstart — zero to chat
 
-**Requirements:** NVIDIA GPU (see note), CUDA 13.0+ toolkit, cmake, Python 3.10+, ~46 GB disk for
+**Requirements:** NVIDIA GPU (see note), CUDA 13.0+ toolkit, cmake, Python 3.10+, ~43 GB disk for
 the pack, and enough combined VRAM+RAM for the model — the reference configuration is a 16 GB GPU
 with 64 GB system RAM; smaller RAM works down to ~48 GB combined because experts yield to the OS
 under pressure.
 
 ```bash
-# 1. Download the quantized pack (45.72 GB)
-huggingface-cli download ouroborosofficial/nemochonk-nano-95b nemochonk-q3k2k-q8d.basalt
+# 1. Download the quantized pack (42.05 GiB; or nemochonk-q3k2k-q8d.basalt for the original release)
+huggingface-cli download ouroborosofficial/nemochonk-nano-95b nemochonk-exl3-experts.basalt
 
 # 2. Build the engine (Windows / Linux)
 cmake --preset release -DBASALT_MODELS=nemochonk
@@ -99,7 +115,7 @@ cmake --build --preset release --target basalt
 pip install regex
 
 # 4. Serve — OpenAI- and Anthropic-compatible API on 127.0.0.1:8080
-./bin/basalt serve /path/to/nemochonk-q3k2k-q8d.basalt
+./bin/basalt serve /path/to/nemochonk-exl3-experts.basalt
 ```
 
 *(Note: until the multi-arch CMake unlock lands, builds target Blackwell — pass
@@ -107,7 +123,7 @@ pip install regex
 
 ```bash
 # 5. Chat
-curl http://127.0.0.1:8080/v1/chat/completions   -H "Content-Type: application/json"   -d '{"model":"nemochonk-q3k2k-q8d","messages":[{"role":"user","content":"hello"}],"max_tokens":128}'
+curl http://127.0.0.1:8080/v1/chat/completions   -H "Content-Type: application/json"   -d '{"model":"nemochonk","messages":[{"role":"user","content":"hello"}],"max_tokens":128}'
 ```
 
 `basalt serve` spawns the Python API wrapper (`serve/`) over the engine child process — OpenAI
@@ -118,12 +134,15 @@ multi-model or tuned deployment use a config file instead:
 {
   "version": 2,
   "models": [
-    { "model": "/path/to/nemochonk-q3k2k-q8d.basalt", "alias": "nemochonk",
-      "kv": "q4", "max-context": 262144, "max-running": 4 }
+    { "model": "/path/to/nemochonk-exl3-experts.basalt", "alias": "nemochonk",
+      "kv": "q4", "max-context": 262144, "max-running": 4, "vram-reserve-mib": 2048 }
   ],
   "server": { "port": 8080 }
 }
 ```
+
+(`vram-reserve-mib 2048` keeps 2 GiB of VRAM headroom for the OS/WDDM at full context — without it the
+expert cache crowds the reserve and a fraction of requests decode degraded on Windows.)
 
 ```bash
 ./bin/basalt serve --config basalt_config.json
@@ -149,7 +168,7 @@ python tools/nemochonk/bench_ab.py --mode solo --samples 6 --max-new 128
 python tools/nemochonk/bench_prefill.py
 
 # Held-out quality gate vs lossless reference
-python tools/nemochonk/eval_heldout_basalt.py --mode eval --model /path/to/nemochonk-q3k2k-q8d.basalt --kv q4 --max-new 32
+python tools/nemochonk/eval_heldout_basalt.py --mode eval --model /path/to/nemochonk-exl3-experts.basalt --kv q4 --max-new 32
 ```
 
 ---
