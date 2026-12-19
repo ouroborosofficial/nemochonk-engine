@@ -4,7 +4,7 @@ A high-performance local inference engine and asymmetric imatrix quantization to
 
 Designed to run a **95B-parameter hybrid Gated-DeltaNet (GDP) + SparseMQA (DSA) + 512-expert Latent MoE + Native 1-Layer Repeated MTP** model at **full 262,144 context** on a single **16 GB consumer GPU + 64 GB host RAM**, with zero NVMe streaming during decode.
 
-> **Status:** Exp 0–7 complete, **EXL3-experts migration validated** (GSM8K **98.0%**, decode parity at ~143 tok/s) and the max-running slot lottery fixed. Multi-architecture (Ampere / Ada / Hopper / Blackwell) CMake unlocking is actively in progress.
+> **Status:** Exp 0–7 complete, **EXL3-experts migration validated** (GSM8K **98.0%**, decode parity at ~143 tok/s) and the max-running slot lottery fixed. Multi-architecture (Ampere / Ada / Hopper / Blackwell) CMake unlocking is actively in progress. Serving has since migrated to upstream Basalt v0.9 + the type-166 EXL3 port — see branch `mistral5-exl3` and [`exl3-recipe/`](exl3-recipe/).
 
 ---
 

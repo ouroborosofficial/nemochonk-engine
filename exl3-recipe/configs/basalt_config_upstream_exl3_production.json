@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "C:/models/basalt-upstream/Mistral-5-Nano-Preview-EXL3.basalt",
+      "alias": "nemochonk-95b-exl3",
+      "kv": "fp8",
+      "max-context": 262144,
+      "max-running": 4,
+      "spec": 4,
+      "vram-reserve-mib": 2048
+    }
+  ],
+  "server": {
+    "port": 8080
+  }
+}
