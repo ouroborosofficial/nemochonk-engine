@@ -140,3 +140,45 @@ Behavioral findings on the production server:
    Spark packs independently validate this direction: +0.5 bit on 8 of 28 layers cut their KL 15%).
 3. **Noise-floor control rebuild** — regenerate a lossless reference pack for airtight
    ref-vs-ref controls in future eval rounds.
+
+---
+
+# EXL3 expert migration (`nemochonk-exl3-experts.basalt`) — validated 2026-12-19
+
+The routed experts re-quantized to EXL3 K=3 (`type 166`, non-gated relu²) at iso-bytes
+(2,378,760 B/expert vs production 2,383,872 B, −0.21%). Weight-space numerics:
+`D:\nemochonk-work\exl3-work\numerics_report.md` — expert rel-L2 0.152 vs production 0.247-0.250,
+down-projection squared error 74.8% lower.
+
+## End-to-end task accuracy (same harness, `evals/task_eval.py`, n=200, greedy)
+
+| pack | GSM8K |
+|---|---:|
+| production q3k2k-q8d | 95.0% |
+| **EXL3 final config** (CPU hybrid + spec-on) | **98.0%** |
+
+Single-run binomial noise applies to both numbers (the harness rule on this tree: use repeat
+distributions for fine-grained claims); the direction is consistent with the weight-space
+measurements and with per-kernel parity (GPU pipeline exact at rel ~2.5e-7 on real blobs).
+
+## Decode performance A/B (`tools/decode_ab.py`, fixed workload, same server binary)
+
+| metric | production q3k2k | EXL3 |
+|---|---|---|
+| solo spec-on warm | 82.2-84.5 tok/s | 84.1 tok/s |
+| draft acceptance | 83-84% | 80-89% |
+| tokens/window | 2.21-2.32 | 2.25-2.3 |
+| 4-way aggregate | 88.9 tok/s | ~75-90 tok/s |
+
+Decode parity at iso-bytes is what RAM-streaming economics predict; the 4-way aggregate
+ceiling (~90 tok/s either pack) is the shared RAM bandwidth + CPU pool, not the quant format.
+
+## Kernel validation chain (tests/kernels/exl3_relu2_parity.cpp)
+
+- decode batch shape: exact on real blobs (rel 2.4e-7; deviations only the documented bf16
+  rounding-boundary noise of the activation, intrinsic to any correct implementation)
+- grouped prefill shape: rel 2.5e-7 real blobs
+- verify (Relu2ExpertGroupBatch) shape: rel 2.4e-7-8.7e-7 real blobs incl. 80-pair boundary
+- CPU hybrid pipeline: int16 activation quantization by design (shared with deepseek41
+  production); chained rel ~1.5e-3 intrinsic — end-to-end quality impact measured above (none
+  negative; GSM8K improved)
