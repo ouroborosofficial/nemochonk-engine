@@ -65,15 +65,23 @@ signal; positions beyond ~50 would be noise even with zero quantization.
 
 ## 4. Long-context needle recall (production server, `--kv q4`, 262144 ctx)
 
-*In progress — table updates when the sweep lands. Harness: `tools/needle_eval.py` driving the
-live server exactly as production serves it.*
+Harness: `tools/needle_eval.py` driving the live production server (4 slots, `--kv q4`, 262144 ctx)
+— one fact needle inserted into synthetic filler at controlled depths, exact-recall question,
+12 cases. Every case through 64k recalled the needle exactly, including 90% depth (needle near the
+end of context); the DSA sparse-attention indexer retrieves outside its 2048-position attention
+window as designed.
 
 | Context | depth 10% | depth 50% | depth 90% |
 |---|:-:|:-:|:-:|
-| 8k | ✅ | ✅ | ✅ |
-| 32k | … | … | … |
-| 64k | … | … | … |
-| 128k | … | … | … |
+| ~9k | ✅ | ✅ | ✅ |
+| ~36k | ✅ | ✅ | ✅ |
+| ~71k | ✅ | ✅ | ✅ |
+| ~140k | ✅ | ✅ | ✅ |
+
+**12/12 needles found exactly**, through ~140k tokens of realized context. Prompt sizes are the
+realized token counts (filler overproduces ~15% to hit target length). The 140k cases each took
+~7 minutes end-to-end dominated by prefill — see the prefill scaling analysis in the experiment
+log (`opt/PLAN.md`), which is a separate performance issue, not a correctness one.
 
 ## 5. Honest caveats
 
