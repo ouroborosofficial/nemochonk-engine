@@ -133,11 +133,24 @@ class NemoChonkTemplate:
 CALLS_RE = re.compile(re.escape(TOOL_CALLS) + r"\s*(\[.*?\])\s*(?=" + re.escape(EOS) + "|$)", re.S)
 
 
+THINK_OPEN = "[THINK]"
+THINK_CLOSE = "[/THINK]"
+_THINK_MARKERS = (THINK_OPEN, THINK_CLOSE)
+
+
 class NemoChonkParser:
-    """Incremental parser of NemoChonk assistant output: content, then [TOOL_CALLS][...] as tool calls."""
+    """Incremental parser of NemoChonk assistant output: [THINK]...[/THINK] reasoning, content,
+    then [TOOL_CALLS][...] as tool calls.
+
+    Two streaming layers: the think filter strips the reasoning markers and routes their content to
+    reasoning events; the text outside them falls through to the content/tool-call machine. Both
+    markers are special tokens, so they always arrive whole in the detokenized stream - but a feed
+    boundary can still split their spelling across chunks, hence the prefix hold-back.
+    """
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
-        self.state = "content"
+        self.state = "content"          # downstream machine: content vs inside [TOOL_CALLS]
+        self.thinking_open = False      # inside [THINK]...[/THINK]
         self.buf = ""
         self.tools = tools
         self.done_calls: list[ToolCall] = []
@@ -168,26 +181,54 @@ class NemoChonkParser:
             events.append(Event("content", text))
         return events
 
+    def _think_events(self, text: str, final: bool = False) -> list[Event]:
+        """Split text on the think markers; marker content becomes reasoning events. Holds back a
+        tail that may still grow into a marker."""
+        events: list[Event] = []
+        rest = text
+        while rest:
+            idxs = [(rest.find(m), m) for m in _THINK_MARKERS if rest.find(m) >= 0]
+            if not idxs:
+                break
+            pos, marker = min(idxs)
+            if pos > 0:
+                seg, rest = rest[:pos], rest[pos:]
+                if self.thinking_open:
+                    events.append(Event("reasoning", seg))
+                else:
+                    events.extend(self._events_for(seg))
+            self.thinking_open = marker == THINK_OPEN
+            rest = rest[len(marker):]
+        if rest and self.thinking_open:
+            events.append(Event("reasoning", rest))
+            rest = ""
+        elif rest:
+            events.extend(self._events_for(rest))
+            rest = ""
+        return events
+
     def feed(self, text: str) -> list[Event]:
         self.buf += text
-        # hold back a tail that may still grow into [TOOL_CALLS] or the JSON array after it
+        # hold back a tail that may still grow into a think marker, [TOOL_CALLS] or the JSON array after it
         idx = self.buf.find(TOOL_CALLS)
+        holds = [TOOL_CALLS, THINK_OPEN, THINK_CLOSE]
         if idx < 0:
             keep = 0
-            for n in range(len(TOOL_CALLS) - 1, 0, -1):
-                if self.buf.endswith(TOOL_CALLS[:n]):
-                    keep = n
-                    break
+            for hold in holds:
+                for n in range(len(hold) - 1, 0, -1):
+                    if self.buf.endswith(hold[:n]):
+                        keep = max(keep, n)
+                        break
             out, self.buf = self.buf[:len(self.buf) - keep], self.buf[len(self.buf) - keep:]
-            return self._events_for(out) if out else []
+            return self._think_events(out) if out else []
         if self._calls_emitted:
             out, self.buf = self.buf, ""
-            return self._events_for(out)
+            return self._think_events(out)
         return []
 
     def finish(self) -> list[Event]:
         out, self.buf = self.buf, ""
-        return self._events_for(out)
+        return self._think_events(out)
 
 
 class NemoChonk(Dialect):
