@@ -183,6 +183,12 @@ if(BUILD_TESTING)
   target_link_libraries(exl3_gpu_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
   basalt_gpu_test(NAME exl3_gpu_parity COMMAND exl3_gpu_parity)
   set_tests_properties(exl3_gpu_parity PROPERTIES TIMEOUT 300)
+  # NemoChonk's non-gated relu^2 EXL3 experts against the format's decoder in double
+  add_executable(exl3_relu2_parity tests/kernels/exl3_relu2_parity.cpp)
+  target_include_directories(exl3_relu2_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(exl3_relu2_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_gpu_test(NAME exl3_relu2_parity COMMAND exl3_relu2_parity)
+  set_tests_properties(exl3_relu2_parity PROPERTIES TIMEOUT 300)
   if(BASALT_MODEL_QWEN4EXP)
   # DEC_MOE's kernels on real GGUF experts, bitwise vs the path they replace (--bench: timings)
   add_executable(dec_moe_parity

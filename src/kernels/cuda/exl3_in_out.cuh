@@ -10,6 +10,7 @@
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -237,6 +238,64 @@ __global__ void __launch_bounds__(kHad) exl3_out_v8_dev_kernel(const unsigned lo
     __shared__ float sm[kHad];
     exl3_out_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, grp_ptr, grp_start, n_groups, ent_dst, dn, out,
                    0, nullptr, n_embd, n_ff, descs, ent_expert_ids);
+}
+
+
+// ---- NemoChonk non-gated relu^2 experts ---------------------------------------------------------------------------
+//
+// The non-gated reduction of the pipeline above: one up matrix, no gate, the activation
+// h = max(c, 0)^2 with c = bf16(clamp * tanh(uv / clamp)) exactly as the ggml-q8_1 production path computes it, and
+// the batch shape of iq_moe_relu2_batch: entry e is expert e (one token), the batch passed by value in constant
+// memory.  The vector tail of a blob is [w1.suh (ne) | w1.svh (nf) | w2.suh (nf) | w2.svh (ne)] fp16 at vec_off.
+
+// The batch's grouped-plan arrays for the shared in/rows kernels: ptr[g] the blob, group g = entry g, token 0.
+__global__ void exl3_relu2_plan_kernel(Relu2ExpertBatch batch, unsigned long long* __restrict__ ptr,
+                                       int32_t* __restrict__ start, int32_t* __restrict__ ng,
+                                       int32_t* __restrict__ tok) {
+    const int i = (int) threadIdx.x;
+    if (i < batch.count) {
+        ptr[i] = (unsigned long long) batch.ptr[i];
+        start[i] = i;
+        tok[i] = 0;
+    }
+    if (i == 0) {
+        start[batch.count] = batch.count;
+        ng[0] = batch.count;
+    }
+}
+
+// h[e] = H (w2.suh * relu2(uv)), split, uv = H (w1 inner) * w1.svh.  Grid (n_ff / 128, batch.count), 128 threads.
+__global__ void __launch_bounds__(kHad) exl3_mid_relu2_kernel(Relu2ExpertBatch batch, size_t vec_off,
+                                                              const float* __restrict__ up, ActRef ha, int n_embd,
+                                                              int n_ff, long long cap, float clamp) {
+    __shared__ float sm[kHad];
+    __shared__ float smax[4];
+    pdl_launch_dependents();
+    pdl_wait();
+    const int e = (int) blockIdx.y;
+    if (e >= batch.count) return;
+    const int tx = (int) threadIdx.x, bx = (int) blockIdx.x;
+    const int i = bx * kHad + tx;
+    const __half* vec = (const __half*) (batch.ptr[e] + vec_off);
+    const float uv = fwht128(up[(size_t) e * n_ff + i], sm, tx) * __half2float(vec[n_embd + i]);
+    const float c = __bfloat162float(__float2bfloat16(clamp * tanhf(uv / clamp)));
+    const float h = c > 0.0f ? c * c : 0.0f;
+    split128(fwht128(h * __half2float(vec[n_embd + n_ff + i]), sm, tx), smax, ha, (size_t) e, n_ff, bx, tx);
+}
+
+// expert_sum[i] += weight[e] * (H (w2 inner) * w2.svh)[i].  Grid (n_embd / 128, batch.count), 128 threads.
+__global__ void __launch_bounds__(kHad) exl3_out_accum_kernel(Relu2ExpertBatch batch, size_t vec_off,
+                                                              const float* __restrict__ dn,
+                                                              float* __restrict__ expert_sum, int n_embd, int n_ff) {
+    __shared__ float sm[kHad];
+    pdl_wait();
+    const int e = (int) blockIdx.y;
+    if (e >= batch.count) return;
+    const int tx = (int) threadIdx.x;
+    const int i = (int) blockIdx.x * kHad + tx;
+    const __half* vec = (const __half*) (batch.ptr[e] + vec_off);
+    const float v = fwht128(dn[(size_t) e * n_embd + i], sm, tx) * __half2float(vec[n_embd + 2 * n_ff + i]);
+    atomicAdd(expert_sum + i, v * batch.weight[e]);
 }
 
 }  // namespace

@@ -88,3 +88,53 @@ Integration shape per phase:
 - The 2bpw path exists in-kernel — a 24-29 GiB tier becomes possible for 32GB-RAM machines
   (new market) at quality still comparable to the CURRENT 45.7 GB pack.
 - Vision tower at 6bpw inside the same pack — the vision branch merge must land first.
+
+## 7. Concrete port design (2026-12-17, post-conversion — implementation contract)
+
+The conversion lane finished: `C:\DiskHold\nemochonk-exl3\nemochonk-exl3-experts.basalt` (42.05 GiB,
+bit-exact validated; blob layout `nemochonk-exl3-nongated-v1` in exl3-work/convert/BLOB-LAYOUT.md).
+Kernel-port design grounded in a full read of both kernel families:
+
+**Architecture verdict**: the port is an *adaptation*, not authorship. deepseek41's production EXL3
+kernels (`src/kernels/cuda/exl3_*.cuh`, ~2100 lines) are tensor-core trellis matmuls with the
+pipeline in -> rows(gate+up) -> mid(swiglu) -> rows(down) -> out. NemoChonk's production expert
+contract is `iq_moe_relu2_batch` (iq_kernels.cu): non-gated w1/w2, activation
+`c = bf16(clamp*tanh(x/clamp)); h = max(c,0)^2` (clamp=16), router-weighted atomic accumulation
+into expert_sum, batch of <= 10 experts per launch, input latent fp32 (never bf16-rounded).
+
+**What reuses as-is**:
+- `exl3_in_kernel` — launched with grid.x = ne/kHad so m=0 always: exactly the non-gated w1 input
+  transform, and the compact xa[cap][ne] layout falls out. vec_off scalar uniform per blob.
+- `exl3_rows` trellis matmuls — RowsArgs parameterized: w1 call n_mat=1 mat_off=0 n_in=768
+  n_out=4096; w2 call n_mat=1 mat_off=0x120000 n_in=4096 n_out=768. Blob tile order is already
+  the engine's native output-major (conversion wrote it so).
+- split128/fwht128/mma machinery, mul1 codebook derivation (type 166 = 160+2*3, fixed K=3).
+
+**New device code** (two small kernels + glue):
+- `exl3_mid_relu2_kernel`: reads up rows gu[e*nf+i] (single-matrix layout); uv = fwht(up)*w1.svh[i]
+  (vec[ne+i]); activation bf16-round(clamp*tanh(uv/clamp)) relu^2; transform fwht(h * w2.suh[i])
+  (vec[ne+nf+i]) split into ha. Vector tail indexing fixed contiguous per-matrix: w1.suh[0,ne),
+  w1.svh[ne,ne+nf), w2.suh[ne+nf,ne+2nf), w2.svh[ne+2nf,2ne+2nf).
+- `exl3_out_accum_kernel`: out = fwht(dn[e*ne+i]) * w2.svh[i] (vec[ne+2nf+i]); atomicAdd
+  (expert_sum+i, out*weight[e]) — no ent_dst indirection (single-token decode contract).
+- tiny plan kernel writing grp_ptr/grp_start/n_groups into scratch (gated_mlp_plan_kernel precedent)
+  — zero H2D copies.
+
+**Host glue**: `exl3_moe_relu2_batch(batch, latent_f32, scratch, expert_sum, ne, nf, clamp, stream)`
+mirroring iq_moe_relu2_batch, + scratch-bytes helper (~400 KB at cap 10).
+
+**pack.cpp**: type 166 accepted in the expert layout table; blob bytes =
+2*exl3_matrix_bytes(166,768,4096) + 19,712 fixed overhead = 2,379,008 exactly; the q3k2k/MXFP4 row
+formulas are bypassed for the type-166 family. Meta `skeleton_gaps` validation expectations updated.
+
+**Session wiring**: run_ffn branches on el.gu_type==166 (like use_k2_mxfp4) into the new batch path;
+fp32 latent already exists; expert_sum zeroing already in launch_moe_router_and_latent.
+NemoCpuMoePool::supports(166,166) stays false initially — CPU-hybrid auto-skips, streaming GPU path
+handles everything (correctness first; AVX-512 non-gated CPU kernels are a follow-up — the in-tree
+exl3 cpu kernels are gated-shaped).
+
+**Staging**: (A) kernel variants + host glue compiling; (B) standalone numerics probe vs CPU
+reference on real blob bytes (expert_ffn.cu probe pattern); (C) pack.cpp + session wiring,
+end-to-end inference; (D) quality validation: KLD vs current pack target matching turboderp's
+measured 0.0194, GSM8K/HumanEval re-eval. Multi-token grouped verify path (iq_moe_relu2_grouped
+sibling) is a fast-follow — verify must not silently fall back to garbage; check dispatch.

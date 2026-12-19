@@ -77,6 +77,18 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
                                 void* scratch, float* out, void* stream, int64_t grid_groups = 0,
                                 float swiglu_limit = 0.f);
 
+/// Bytes of scratch `exl3_moe_relu2_batch` needs for `cap` entries at (n_in, n_ff).
+size_t exl3_relu2_scratch_bytes(int64_t cap, int64_t n_in, int64_t n_ff);
+
+/// NemoChonk's non-gated clamped-relu^2 experts on EXL3 blobs (`nemochonk-exl3-nongated-v1`): iq_moe_relu2_batch's
+/// contract with x the fp32 latent row (never bf16-rounded, no q8_1).  Every blob is [w1.trellis | w2.trellis |
+/// mul1/descriptor slack | w1.suh w1.svh w2.suh w2.svh] with the fp16 vector tail the blob's last 4 (n_in + n_ff)
+/// bytes and the two trellis matrices contiguous from byte 0, each exl3_matrix_bytes(type, n_in, n_ff).  The
+/// activation is h = max(c, 0)^2 with c = bf16(clamp * tanh(uv / clamp)) exactly as the q8_1 path computes it, and
+/// the result accumulates weight-scaled into expert_sum.  Returns false for an unsupported type or geometry.
+bool exl3_moe_relu2_batch(int type, size_t blob_bytes, const Relu2ExpertBatch& batch, const float* x, void* scratch,
+                          float* expert_sum, int64_t n_in, int64_t n_ff, float clamp, void* stream);
+
 /// One expert blob's gate and up in the original basis as fp16, interleaved as the prompt path reads them: row 2r =
 /// gate row r, row 2r+1 = up row r, n_embd values each.
 void exl3_dequant_gu_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream);

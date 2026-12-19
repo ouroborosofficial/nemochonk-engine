@@ -4,6 +4,8 @@
 
 #include "basalt/model/pack_json.hpp"
 
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+
 #include <climits>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +29,7 @@ constexpr int kTypeBf16 = 30;
 constexpr int kTypeMxfp4 = 39;
 
 bool supported_expert_type(int t) {
+    if (kernels::cpu::exl3_supported(t)) return true;
     return ggml_row_bytes(t, 256) > 0 && t != kTypeBf16 && t != kTypeF32;
 }
 
@@ -149,6 +152,14 @@ uint64_t ggml_row_bytes(int type, int n) {
 }
 
 uint64_t expert_blob_bytes_typed(int gu_type, int d_type, int n_latent, int n_ff) {
+    if (kernels::cpu::exl3_supported(gu_type) && kernels::cpu::exl3_supported(d_type)) {
+        // nemochonk-exl3-nongated-v1: [w1.trellis | w2.trellis] contiguous, then 256 bytes of mul1/descriptor/pad,
+        // then the fp16 vector tail [w1.suh | w1.svh | w2.suh | w2.svh], 4 (n_latent + n_ff) bytes.
+        if (gu_type != d_type) return 0;   // the v1 layout is fixed-rate across both matrices
+        const uint64_t trellis = (uint64_t) kernels::cpu::exl3_matrix_bytes(gu_type, n_latent, n_ff);
+        if (trellis == 0) return 0;
+        return 2 * trellis + 256 + (uint64_t) (4 * (n_latent + n_ff));
+    }
     const uint64_t up_row = ggml_row_bytes(gu_type, n_latent);
     const uint64_t down_row = ggml_row_bytes(d_type, n_ff);
     if (up_row == 0 || down_row == 0) return 0;

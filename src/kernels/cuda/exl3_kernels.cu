@@ -282,6 +282,68 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
     check("exl3_expert_grouped_v8_dev");
 }
 
+size_t exl3_relu2_scratch_bytes(int64_t cap, int64_t n_in, int64_t n_ff) {
+    const size_t c = (size_t) cap, f = sizeof(float), h = sizeof(__half);
+    auto split = [&](size_t rows, int64_t n) { return 2 * al256(rows * (size_t) n * h) + al256(rows * (size_t) (n / kHad) * f); };
+    const size_t plan = al256(8 * c) + al256(4 * (c + 1)) + al256(4) + al256(4 * c);
+    return plan + split(c, n_in) + al256(c * (size_t) n_ff * f) + split(c, n_ff) + al256(c * (size_t) n_in * f);
+}
+
+bool exl3_moe_relu2_batch(int type, size_t blob_bytes, const Relu2ExpertBatch& batch, const float* x, void* scratch,
+                          float* expert_sum, int64_t n_in, int64_t n_ff, float clamp, void* stream) {
+    if (batch.count <= 0) return true;
+    if (!cpu::exl3_supported(type) || batch.count > 10 || n_in <= 0 || n_ff <= 0 || n_in % kHad != 0 ||
+        n_ff % kHad != 0)
+        return false;
+    const size_t trellis = cpu::exl3_matrix_bytes(type, n_in, n_ff);
+    const size_t vec_bytes = 4 * (size_t) (n_in + n_ff);
+    if (trellis == 0 || blob_bytes < 2 * trellis + vec_bytes) return false;
+    const size_t vec_off = blob_bytes - vec_bytes;
+    cudaStream_t s = (cudaStream_t) stream;
+    const int ne = (int) n_in, nf = (int) n_ff;
+    const size_t c = (size_t) batch.count, f = sizeof(float);
+    uint8_t* p = (uint8_t*) scratch;
+    auto take = [&](size_t bytes) {
+        uint8_t* r = p;
+        p += al256(bytes);
+        return r;
+    };
+    unsigned long long* plan_ptr = (unsigned long long*) take(8 * c);
+    int32_t* plan_start = (int32_t*) take(4 * (c + 1));
+    int32_t* plan_ng = (int32_t*) take(4);
+    int32_t* plan_tok = (int32_t*) take(4 * c);
+    auto split = [&](size_t rows, int n) {
+        ActRef r;
+        r.hi = (__half*) take(rows * (size_t) n * sizeof(__half));
+        r.lo = (__half*) take(rows * (size_t) n * sizeof(__half));
+        r.inv = (float*) take(rows * (size_t) (n / kHad) * f);
+        return r;
+    };
+    const ActRef xa = split(c, ne);
+    float* up = (float*) take(c * (size_t) nf * f);
+    const ActRef ha = split(c, nf);
+    float* dn = (float*) take(c * (size_t) ne * f);
+    const unsigned ce = (unsigned) batch.count;
+    const int k2 = cpu::exl3_k2(type);
+
+    exl3_relu2_plan_kernel<<<1, 32, 0, s>>>(batch, plan_ptr, plan_start, plan_ng, plan_tok);
+    // grid x = ne / kHad only, so the shared in kernel's matrix index m is always 0: the w1 transform alone, in
+    // the compact [cap][ne] layout.
+    exl3_in_kernel<<<dim3((unsigned) (ne / kHad), ce), kHad, 0, s>>>(plan_ptr, plan_start, plan_ng, plan_tok, x, xa,
+                                                                     vec_off, nullptr, ne, nf, (long long) batch.count);
+    PdlScope pdl(true);
+    RowsArgs a{plan_ptr, plan_start, plan_ng, xa, up, 0, 0, (long long) batch.count, 1, ne, nf};
+    launch_rows(k2, dim3((unsigned) (nf / 16), ce), s, a);
+    launch_pdl(exl3_mid_relu2_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, batch, vec_off,
+               (const float*) up, ha, ne, nf, (long long) batch.count, clamp);
+    RowsArgs d{plan_ptr, plan_start, plan_ng, ha, dn, trellis, 0, (long long) batch.count, 1, nf, ne};
+    launch_rows(k2, dim3((unsigned) (ne / 16), ce), s, d);
+    launch_pdl(exl3_out_accum_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, batch, vec_off,
+               (const float*) dn, expert_sum, ne, nf);
+    check("exl3_moe_relu2_batch");
+    return true;
+}
+
 void exl3_dequant_gu_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream) {
     exl3_dequant_gu_f16_multi(L, &blob, &dst, 1, stream);
 }
