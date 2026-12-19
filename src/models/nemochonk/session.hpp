@@ -46,10 +46,8 @@ public:
     void images_done() override;
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override;
     model::Result copy_logits(int row, float* out) override;
-    model::Result set_logit_bias(const float* bias) override {
-        if (bias == nullptr) return {};
-        return {model::Status::NotImplemented, "nemochonk: logit bias not implemented"};
-    }
+    model::Result set_logit_bias(const float* bias) override;
+    bool slot_logit_bias() const override { return true; }
     int max_window() const override { return m_.spec() >= 2 ? std::min(m_.spec(), kMaxSpecWindow) : 1; }
     bool copy_drafts() const override { return max_window() > 1; }
     int batch_rows() const override { return 8; }
@@ -188,6 +186,8 @@ private:
     int32_t* pick_dev_ = nullptr;
     uint32_t* resample_mask_dev_ = nullptr;   // [(n_vocab+31)/32] allow-bitmask staging for resample_row
     float* resample_bias_dev_ = nullptr;      // [n_vocab] fp32 logit-bias staging for resample_row
+    float* bias_dev_ = nullptr;               // [n_vocab] fp32 session logit bias installed by set_logit_bias
+    bool bias_active_ = false;
     kernels::SamplerParams last_sp_;          // the last decode window's sampling (resample redraws it, constrained)
     bool have_sp_ = false;
     bool last_win_spec_ = false;   // the last window's row logits are in spec_logits_ (verify or batch), else logits_

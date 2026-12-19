@@ -97,12 +97,55 @@ bool NemoSession::init_device(std::string& err) {
         return false;
     }
     core::OnDevice here(m_.device());
-    if (cudaError_t e = cudaStreamCreate(&stream_); e != cudaSuccess) {
+    // BASALT_STREAM_FLAGS: the max-running slot lottery mitigation.  On WDDM the stock stream mix (a legacy-
+    // synchronizing default stream_ per session) leaves one slot's channel serialized behind the expert-streaming
+    // bulk DMA roughly three launches in four: that slot decodes at a third of the speed, prefill included, with
+    // every kernel inflated 10-200x in the profiler while the GPU sits 98% busy.  Non-blocking high-priority
+    // streams measured clean in every probe (solo and 4-way concurrent), so they are the default; the env var
+    // overrides for experiments.  comma-separated tokens: `nonblock`, `hi`, `lo`; `stock` restores the old mix.
+    static const unsigned stream_flags = [] {
+        unsigned f = 1u | 2u;
+        const char* v = std::getenv("BASALT_STREAM_FLAGS");
+        if (v != nullptr) {
+            f = 0;
+            if (strstr(v, "stock") == nullptr) {
+                if (strstr(v, "nonblock") != nullptr) f |= 1u;
+                if (strstr(v, "hi") != nullptr) f |= 2u;
+                if (strstr(v, "lo") != nullptr) f |= 4u;
+            }
+        }
+        return f;
+    }();
+    int prio = 0;
+    bool use_prio = false;
+    if ((stream_flags & 6u) != 0) {
+        int lo_p = 0, hi_p = 0;
+        if (cudaDeviceGetStreamPriorityRange(&lo_p, &hi_p) == cudaSuccess) {
+            prio = (stream_flags & 2u) != 0 ? hi_p : lo_p;
+            use_prio = true;
+        }
+    }
+    const unsigned nb = (stream_flags & 1u) != 0 ? cudaStreamNonBlocking : 0u;
+    cudaError_t e;
+    if (use_prio) {
+        e = cudaStreamCreateWithPriority(&stream_, nb, prio);
+    } else if (nb != 0) {
+        e = cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking);
+    } else {
+        e = cudaStreamCreate(&stream_);
+    }
+    if (e != cudaSuccess) {
         err = std::string("cudaStreamCreate: ") + cudaGetErrorString(e);
         return false;
     }
-    if (cudaError_t e = cudaStreamCreateWithFlags(&control_stream_, cudaStreamNonBlocking); e != cudaSuccess) {
-        err = std::string("cudaStreamCreate router copyback stream: ") + cudaGetErrorString(e);
+    cudaError_t ce;
+    if (use_prio) {
+        ce = cudaStreamCreateWithPriority(&control_stream_, cudaStreamNonBlocking, prio);
+    } else {
+        ce = cudaStreamCreateWithFlags(&control_stream_, cudaStreamNonBlocking);
+    }
+    if (ce != cudaSuccess) {
+        err = std::string("cudaStreamCreate router copyback stream: ") + cudaGetErrorString(ce);
         return false;
     }
     if (cudaError_t e = cudaEventCreateWithFlags(&router_done_event_, cudaEventDisableTiming); e != cudaSuccess) {
@@ -355,6 +398,7 @@ bool NemoSession::sample_row(const model::DecodeRequest& r, int row, int32_t& to
         p.greedy = true;
         p.temperature = 0.0f;
     }
+    if (bias_active_) p.logit_bias = bias_dev_;
     // This session drafts nothing: the shared sampler's speculative inputs are always absent.
     p.n_drawn = 0;
     p.drafts = nullptr;
@@ -420,6 +464,7 @@ model::Result NemoSession::decode_window(const model::DecodeRequest& r) {
                 p.greedy = true;
                 p.temperature = 0.0f;
             }
+            if (bias_active_) p.logit_bias = bias_dev_;
             p.n_drawn = 0;
             p.drafts = nullptr;
             p.q_ids = nullptr;
@@ -596,6 +641,7 @@ model::Result NemoSession::decode_batch(model::ModelSession* const* sessions, co
             p.greedy = true;
             p.temperature = 0.0f;
         }
+        if (ss[(size_t) i] != nullptr && ss[(size_t) i]->bias_active_) p.logit_bias = ss[(size_t) i]->bias_dev_;
         p.n_drawn = 0;
         p.drafts = nullptr;
         p.q_ids = nullptr;
@@ -784,6 +830,24 @@ model::Result NemoSession::prefill_chunk(const model::PrefillRequest& r) {
         if (r.progress) r.progress(i + 1);
     }
     if (!finish_cuda("prefill", err)) return {model::Status::Error, "nemochonk: " + err};
+    return {};
+}
+
+model::Result NemoSession::set_logit_bias(const float* bias) {
+    if (bias == nullptr) {
+        bias_active_ = false;
+        return {};
+    }
+    const size_t n_vocab = (size_t) m_.geo().n_vocab;
+    if (bias_dev_ == nullptr) {
+        if (cudaMalloc((void**) &bias_dev_, n_vocab * 4) != cudaSuccess)
+            return {model::Status::Error, "nemochonk: out of device memory for the session logit bias"};
+        allocations_.push_back(bias_dev_);
+    }
+    // synchronous copy: the caller's host buffer is borrowed, and this runs at most once per request
+    if (cudaMemcpy(bias_dev_, bias, n_vocab * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+        return {model::Status::Error, "nemochonk: the session logit-bias upload failed"};
+    bias_active_ = true;
     return {};
 }
 
