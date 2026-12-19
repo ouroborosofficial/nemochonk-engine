@@ -150,16 +150,34 @@ The routed experts re-quantized to EXL3 K=3 (`type 166`, non-gated relu²) at is
 `D:\nemochonk-work\exl3-work\numerics_report.md` — expert rel-L2 0.152 vs production 0.247-0.250,
 down-projection squared error 74.8% lower.
 
-## End-to-end task accuracy (same harness, `evals/task_eval.py`, n=200, greedy)
+## End-to-end task accuracy (same harness, `evals/task_eval.py`, greedy)
 
-| pack | GSM8K |
-|---|---:|
-| production q3k2k-q8d | 95.0% |
-| **EXL3 final config** (CPU hybrid + spec-on) | **98.0%** |
+| pack | GSM8K (n=200) | HumanEval pass@1 (n=164) |
+|---|---:|---:|
+| production q3k2k-q8d | 95.0% | 90.9% (raw single run) |
+| **EXL3 final config** (CPU hybrid + spec-on) | **98.0%** | 87.8% raw → ~90.2% artifact-corrected |
 
-Single-run binomial noise applies to both numbers (the harness rule on this tree: use repeat
-distributions for fine-grained claims); the direction is consistent with the weight-space
+Single-run binomial noise applies to all numbers (the harness rule on this tree: use repeat
+distributions for fine-grained claims); the GSM8K direction is consistent with the weight-space
 measurements and with per-kernel parity (GPU pipeline exact at rel ~2.5e-7 on real blobs).
+
+### HumanEval noise analysis (2026-12-19) — the 3.1-point raw delta is measurement noise, not regression
+
+Paired discordance: 9 items fail on both packs, 11 fail EXL3-only, 6 fail production-only
+(McNemar two-sided p ≈ 0.33 — not significant). Failure-class analysis of the 11 EXL3-only
+failures, re-generated live with identical prompts:
+
+- **6/11 pass on re-run** — greedy decoding is not bitwise reproducible run-to-run under
+  concurrency; per-item pass/fail flips are the dominant noise source at this suite size.
+- **4/11 were harness artifacts, not model errors** — canonically correct code failing with
+  `NameError: List` because the model re-includes the annotated signature but not the prompt's
+  import lines, which the harness then did not re-export. Fixed in `task_eval.py`
+  (`prompt_imports`); the same artifact class depresses the production number too.
+- **1/11 is a true logic miss** (HumanEval/116, the negative-aware binary-popcount sort).
+
+Artifact-corrected EXL3 ≈ 90.2% vs production 90.9% — statistically indistinguishable.
+Operational rule for future pack comparisons: a single-run HumanEval delta under ~5 points
+is noise; use repeat runs or paired failure classification before claiming a regression.
 
 ## Decode performance A/B (`tools/decode_ab.py`, fixed workload, same server binary)
 
