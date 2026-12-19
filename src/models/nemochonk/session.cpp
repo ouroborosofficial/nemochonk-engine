@@ -391,6 +391,10 @@ model::Result NemoSession::decode_window(const model::DecodeRequest& r) {
     if (r.tokens == nullptr || r.n_tokens < 1) return {model::Status::Refused, "nemochonk: an empty decode window"};
     if (r.pos < 0 || r.pos + r.n_tokens > ctx_) return {model::Status::Refused, "nemochonk: the decode window leaves the context"};
     std::string err;
+    if (r.sampling != nullptr) {
+        last_sp_ = *r.sampling;
+        have_sp_ = true;
+    }
     core::OnDevice here(m_.device());
     if (!accept_position(r.pos, err)) return {model::Status::Error, "nemochonk: " + err};
 
@@ -465,6 +469,7 @@ model::Result NemoSession::decode_window(const model::DecodeRequest& r) {
             }
 
             last_win_pos_ = r.pos;
+            last_win_spec_ = true;
             last_win_T_ = T;
             last_win_kept_ = T;
             for (int i = 0; i < T; ++i) last_win_tokens_[i] = r.tokens[i];
@@ -510,6 +515,11 @@ model::Result NemoSession::decode_window(const model::DecodeRequest& r) {
     if (r.next_token != nullptr) *r.next_token = picks[(size_t) r.n_tokens - 1];
     if (!synced && !finish_cuda("decode window", err)) return {model::Status::Error, "nemochonk: " + err};
     last_win_pos_ = r.pos;
+    // The per-token loop keeps only the final row's logits (logits_ is rewritten every row), so no
+    // multi-row logits survive this path at all: spec=false maps row 0 (the only resamplable row of
+    // a T=1 window) to logits_, and any later row of a wider window errors honestly instead of
+    // reading stale rows.
+    last_win_spec_ = false;
     last_win_T_ = r.n_tokens;
     last_win_kept_ = r.n_tokens;
     for (int i = 0; i < std::min(r.n_tokens, kMaxSpecWindow); ++i) last_win_tokens_[i] = r.tokens[i];
@@ -571,7 +581,13 @@ model::Result NemoSession::decode_batch(model::ModelSession* const* sessions, co
         const model::DecodeRequest& r = reqs[i];
         const int Ti = r.n_tokens;
         kernels::SamplerParams p;
-        if (r.sampling != nullptr) p = *r.sampling;
+        if (r.sampling != nullptr) {
+            p = *r.sampling;
+            if (ss[(size_t) i] != nullptr) {
+                ss[(size_t) i]->last_sp_ = *r.sampling;
+                ss[(size_t) i]->have_sp_ = true;
+            }
+        }
         else {
             p.greedy = true;
             p.temperature = 0.0f;
@@ -621,6 +637,23 @@ model::Result NemoSession::decode_batch(model::ModelSession* const* sessions, co
         }
         off += Ti;
     }
+    // The window's rows all live in THIS (the leader's) spec_logits_; copy each other session's rows into
+    // its own buffer so a later per-session copy_logits / resample_row (the grammar guards) reads the
+    // right memory - rows are contiguous per session at the running offset, sized by kMaxBatchTokens in
+    // every session, which forward_multi_batch has already allocated.
+    off = 0;
+    for (int i = 0; i < n; ++i) {
+        const int Ti = reqs[i].n_tokens;
+        NemoSession* s_i = ss[(size_t) i];
+        if (s_i != this && s_i->spec_logits_ != nullptr) {
+            if (cudaMemcpyAsync(s_i->spec_logits_, spec_logits_ + (size_t) off * (size_t) n_vocab,
+                                (size_t) Ti * (size_t) n_vocab * sizeof(float),
+                                cudaMemcpyDeviceToDevice, stream_) != cudaSuccess) {
+                return {model::Status::Error, "nemochonk: the per-session logits copyback failed"};
+            }
+        }
+        off += Ti;
+    }
     if (!finish_cuda("batched multi-session window", err)) return {model::Status::Error, "nemochonk: " + err};
 
     off = 0;
@@ -633,6 +666,7 @@ model::Result NemoSession::decode_batch(model::ModelSession* const* sessions, co
         }
         if (r.next_token != nullptr) *r.next_token = spec_picks_host_[off + Ti - 1];
         s_i->last_win_pos_ = r.pos;
+        s_i->last_win_spec_ = true;
         s_i->last_win_T_ = Ti;
         s_i->last_win_kept_ = Ti;
         for (int t = 0; t < Ti; ++t) s_i->last_win_tokens_[t] = r.tokens[t];
@@ -703,13 +737,71 @@ model::Result NemoSession::prefill_chunk(const model::PrefillRequest& r) {
     return {};
 }
 
+model::Result NemoSession::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
+    // Redraw a row of the last window under the serve layer's constraint mask/bias (grammar or script
+    // guards).  The draw reuses the request's sampling parameters verbatim - same seed and counter, so
+    // the constrained redraw is the same Philox stream the unconstrained draw used - with only the
+    // allow/bias narrowing applied.  Repetition penalties do not reapply (the constraint bias dominates
+    // in every context the guards engage).
+    const int n_vocab = (int) m_.geo().n_vocab;
+    const float* src = nullptr;
+    if (last_win_spec_ && row >= 0 && row < last_win_T_ && spec_logits_ != nullptr) {
+        src = spec_logits_ + (size_t) row * (size_t) n_vocab;
+    } else if (!last_win_spec_ && row == 0) {
+        src = logits_;
+    } else {
+        return {model::Status::NotImplemented,
+                "nemochonk: resample row out of range (row=" + std::to_string(row) +
+                " T=" + std::to_string(last_win_T_) + " spec=" + std::to_string(last_win_spec_ ? 1 : 0) +
+                " buf=" + std::to_string(spec_logits_ != nullptr ? 1 : 0) + ")"};
+    }
+    if (!have_sp_) return {model::Status::Error, "nemochonk: resample before any decode window"};
+    core::OnDevice here(m_.device());
+    std::string err;
+    const size_t mask_words = ((size_t) n_vocab + 31) / 32;
+    if (allow_mask != nullptr && resample_mask_dev_ == nullptr) {
+        if (cudaMalloc((void**) &resample_mask_dev_, mask_words * 4) != cudaSuccess)
+            return {model::Status::Error, "nemochonk: out of device memory for the resample mask"};
+        allocations_.push_back(resample_mask_dev_);
+    }
+    if (bias != nullptr && resample_bias_dev_ == nullptr) {
+        if (cudaMalloc((void**) &resample_bias_dev_, (size_t) n_vocab * 4) != cudaSuccess)
+            return {model::Status::Error, "nemochonk: out of device memory for the resample bias"};
+        allocations_.push_back(resample_bias_dev_);
+    }
+    if (allow_mask != nullptr &&
+        cudaMemcpyAsync(resample_mask_dev_, allow_mask, mask_words * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+        return {model::Status::Error, "nemochonk: the resample mask upload failed"};
+    if (bias != nullptr &&
+        cudaMemcpyAsync(resample_bias_dev_, bias, (size_t) n_vocab * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+        return {model::Status::Error, "nemochonk: the resample bias upload failed"};
+
+    kernels::SamplerParams p = last_sp_;
+    p.n_drawn = 0;
+    p.drafts = nullptr;
+    p.q_ids = nullptr;
+    p.q_p = nullptr;
+    p.q_n = 0;
+    p.counter += (uint64_t) row;
+    p.logit_bias = bias != nullptr ? resample_bias_dev_ : nullptr;
+    p.allow_mask = allow_mask != nullptr ? resample_mask_dev_ : nullptr;
+    const bool narrow = kernels::sampler_list_len(p.top_k, n_vocab) <= kernels::kSamplerNarrowMax;
+    if (!p.greedy && p.temperature > 0.0f && !narrow && !kernels::sampler_wide_reserve(n_vocab, stream_))
+        return {model::Status::Error, "nemochonk: out of device memory for the wide sampler"};
+    kernels::sample_tokens(src, 1, n_vocab, nullptr, 0, p, pick_dev_, stream_);
+    if (cudaMemcpyAsync(&token, pick_dev_, 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
+        return {model::Status::Error, "nemochonk: the resampled-token copy could not be queued"};
+    if (!finish_cuda("resample", err)) return {model::Status::Error, "nemochonk: " + err};
+    return {};
+}
+
 model::Result NemoSession::copy_logits(int row, float* out) {
     if (out == nullptr) return {model::Status::Error, "nemochonk: null copy_logits buffer"};
     const int n_vocab = (int) m_.geo().n_vocab;
     const float* src = nullptr;
-    if (last_win_T_ > 1 && row >= 0 && row < last_win_T_ && spec_logits_ != nullptr) {
+    if (last_win_spec_ && row >= 0 && row < last_win_T_ && spec_logits_ != nullptr) {
         src = spec_logits_ + (size_t) row * (size_t) n_vocab;
-    } else if (row == 0) {
+    } else if (!last_win_spec_ && row == 0) {
         src = logits_;
     } else {
         return {model::Status::NotImplemented, "nemochonk: copy_logits row out of range"};

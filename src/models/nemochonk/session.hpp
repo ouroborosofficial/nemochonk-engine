@@ -77,6 +77,7 @@ private:
     bool run_ffn(const Block& block, const uint16_t*& update, const uint16_t*& extra, std::string& err);
     bool stream_expert(const Block& block, int expert, std::string& err);
     bool sample_row(const model::DecodeRequest& r, int row, int32_t& token, std::string& err);
+    model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     bool finish_cuda(const char* what, std::string& err);
     void dump_streams(int64_t pos, int block);
     void dump_logits(int64_t pos);
@@ -174,6 +175,11 @@ private:
 
     float* logits_ = nullptr;              // [262144] fp32
     int32_t* pick_dev_ = nullptr;
+    uint32_t* resample_mask_dev_ = nullptr;   // [(n_vocab+31)/32] allow-bitmask staging for resample_row
+    float* resample_bias_dev_ = nullptr;      // [n_vocab] fp32 logit-bias staging for resample_row
+    kernels::SamplerParams last_sp_;          // the last decode window's sampling (resample redraws it, constrained)
+    bool have_sp_ = false;
+    bool last_win_spec_ = false;   // the last window's row logits are in spec_logits_ (verify or batch), else logits_
     int32_t* history_dev_ = nullptr;
     int history_cap_ = 4096;
 
