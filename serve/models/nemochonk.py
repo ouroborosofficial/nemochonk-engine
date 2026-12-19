@@ -197,6 +197,8 @@ class NemoChonkParser:
         self.name, self.raw, self.streamed, self.fed = "", "", 0, 0
         self.json = frontend.JsonPrefix()
         self.call = None
+        self.arr_mode = False           # pre-v11 wire form: `[{"name":..., "arguments":...}]` after the marker
+        self.arr_done = False
 
     def _malformed(self, out: list, head: str) -> None:
         """A call shape the format never writes: the markup read so far is the answer's text, as written."""
@@ -258,7 +260,20 @@ class NemoChonkParser:
 
     # ------------------------------------------------------------------ a call
     def _call(self, out: list) -> bool:
-        if self.sub == "name":
+        if self.sub == "name" and not self.arr_mode:
+            # pre-v11 wire form detection: the model writes `[` or `{` straight after the marker - a json
+            # array (or bare object) of {"name", "arguments"} calls instead of canonical name[ARGS]json.
+            # What it never writes canonically is a name starting with a bracket or brace, so the first
+            # non-space character decides.
+            probe = self.buf.lstrip()
+            if probe[:1] in ("[", "{"):
+                skipped = len(self.buf) - len(probe)
+                self.arr_mode = True
+                self.sub = "args"
+                self.raw = ""
+                self.fed = 0
+                self.buf = probe
+                return True
             at = self.buf.find(MARK_ARGS)
             if at < 0:
                 if MARK_CALLS in self.buf:              # a second opener where the args belong: the first is text
@@ -293,6 +308,38 @@ class NemoChonkParser:
         end = self.json.safe                # the value's own end: what follows is not the call's
         rest, self.raw = self.raw[end:], self.raw[:end]
         self.buf = rest + self.buf
+        if self.arr_mode:
+            # the pre-v11 wire form: one json array (or bare object) of {"name", "arguments"} entries.
+            try:
+                parsed = json.loads(self.raw)
+            except ValueError:
+                parsed = None
+            entries = parsed if isinstance(parsed, list) else [parsed] if isinstance(parsed, dict) else []
+            calls = []
+            for entry in entries:
+                if not isinstance(entry, dict) or ("name" not in entry and "arguments" not in entry):
+                    continue
+                ename = entry.get("name")
+                eargs = entry.get("arguments")
+                if eargs is None:
+                    eargs = {}
+                elif isinstance(eargs, str):
+                    try:
+                        eargs = json.loads(eargs) if eargs.strip() else {}
+                    except ValueError:
+                        eargs = {}
+                if not isinstance(eargs, dict):
+                    eargs = {}
+                calls.append(ToolCall(name=ename if isinstance(ename, str) else "", arguments=eargs))
+            self.raw, self.arr_mode = "", False
+            if not calls:
+                self._malformed(out, TOOL_CALLS)
+                return True
+            self.state = "content"
+            self.call = None
+            for c in calls:
+                out.append(Event("tool_call", call=c))
+            return True
         try:
             args = json.loads(self.raw)
         except ValueError:

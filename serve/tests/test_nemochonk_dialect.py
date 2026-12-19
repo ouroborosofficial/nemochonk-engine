@@ -227,6 +227,45 @@ class ReplyParser(unittest.TestCase):
         events, _ = parse([MARK_CALLS + "get_weather" + MARK_ARGS + '{"city": "Paris"}'], stream_tools=False)
         self.assertEqual([e.kind for e in events], ["tool_call"])
 
+# --------------------------------------------------------------------------- pre-v11 wire form
+# The production model reliably writes `[{"name":..., "arguments":...}]` after the [TOOL_CALLS]
+# mark instead of canonical name[ARGS]json (observed live across temperatures and reasoning efforts,
+# few-shot resistant). The parser reads both.
+
+
+class PreV11WireForm(unittest.TestCase):
+    def test_array_single_call(self):
+        events, _ = parse([MARK_CALLS + '[{"name": "get_weather", "arguments": {"city": "Paris"}}]'])
+        calls = [e for e in events if e.kind == "tool_call"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].call.name, "get_weather")
+        self.assertEqual(calls[0].call.arguments, {"city": "Paris"})
+
+    def test_array_two_calls(self):
+        events, _ = parse([MARK_CALLS + '[{"name": "a", "arguments": {}}, {"name": "b", "arguments": {"x": 1}}]'])
+        calls = [e for e in events if e.kind == "tool_call"]
+        self.assertEqual([c.call.name for c in calls], ["a", "b"])
+        self.assertEqual(calls[1].call.arguments, {"x": 1})
+
+    def test_bare_object(self):
+        events, _ = parse([MARK_CALLS + '{"name": "search_files", "arguments": {"pattern": "README*"}}'])
+        calls = [e for e in events if e.kind == "tool_call"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].call.arguments, {"pattern": "README*"})
+
+    def test_chunked_small(self):
+        wire = MARK_CALLS + '[{"name": "search_files", "arguments": {"pattern": "x"}}]'
+        events, _ = parse([wire[i:i + 3] for i in range(0, len(wire), 3)])
+        calls = [e for e in events if e.kind == "tool_call"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].call.name, "search_files")
+
+    def test_canonical_format_still_parses(self):
+        events, _ = parse([MARK_CALLS + 'search_files' + MARK_ARGS + '{"pattern": "y"}'])
+        calls = [e for e in events if e.kind == "tool_call"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].call.arguments, {"pattern": "y"})
+
 
 if __name__ == "__main__":
     unittest.main()
