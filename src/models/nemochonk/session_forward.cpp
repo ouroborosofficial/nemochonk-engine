@@ -10,6 +10,8 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/model/beside.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
@@ -573,6 +575,7 @@ bool NemoSession::run_ffn(const Block& block, const uint16_t*& update, const uin
     const bool use_stream = (expert_stream != nullptr && expert_stream->enabled());
     const ExpertLayer& el = m_.pack().experts[(size_t) b];
     const bool use_k2_mxfp4 = (el.gu_type == kTypeMxfp4 && el.d_type == kTypeMxfp4);
+    const bool use_exl3 = basalt::kernels::cpu::exl3_supported(el.gu_type) && el.gu_type == el.d_type;
     NemoCpuMoePool* cpu_pool = m_.cpu_moe_pool();
     const bool use_cpu_hybrid = (use_stream && expert_stream->is_zero_nvme() && cpu_pool != nullptr &&
                                  !use_k2_mxfp4 && g.n_used <= 10 &&
@@ -660,9 +663,14 @@ bool NemoSession::run_ffn(const Block& block, const uint16_t*& update, const uin
                     hit_b.weight[hit_b.count] = weights_host[plan.gpu_idx[k]];
                     hit_b.count++;
                 }
-                if (!basalt::kernels::iq_moe_relu2_batch(el.gu_type, el.d_type, hit_b, latent_q8_1_, moe_h_q8_1_,
-                                                         expert_sum_, g.n_latent, g.n_ff_exp, g.activation_clamp,
-                                                         stream_)) {
+                const bool hit_ok = use_exl3
+                    ? basalt::kernels::exl3_moe_relu2_batch(el.gu_type, el.blob_bytes, hit_b, latent_, exl3_scratch_,
+                                                            expert_sum_, g.n_latent, g.n_ff_exp, g.activation_clamp,
+                                                            stream_)
+                    : basalt::kernels::iq_moe_relu2_batch(el.gu_type, el.d_type, hit_b, latent_q8_1_, moe_h_q8_1_,
+                                                          expert_sum_, g.n_latent, g.n_ff_exp, g.activation_clamp,
+                                                          stream_);
+                if (!hit_ok) {
                     err = "hybrid GPU hit batch failed";
                     return false;
                 }
@@ -760,9 +768,13 @@ bool NemoSession::run_ffn(const Block& block, const uint16_t*& update, const uin
                     batch.weight[batch.count] = weights_host[idx];
                     batch.count++;
                 }
-                if (!basalt::kernels::iq_moe_relu2_batch(el.gu_type, el.d_type, batch, latent_q8_1_, moe_h_q8_1_,
-                                                         expert_sum_, g.n_latent, g.n_ff_exp, g.activation_clamp,
-                                                         stream_)) {
+                if (use_exl3
+                        ? !basalt::kernels::exl3_moe_relu2_batch(el.gu_type, el.blob_bytes, batch, latent_,
+                                                                 exl3_scratch_, expert_sum_, g.n_latent, g.n_ff_exp,
+                                                                 g.activation_clamp, stream_)
+                        : !basalt::kernels::iq_moe_relu2_batch(el.gu_type, el.d_type, batch, latent_q8_1_, moe_h_q8_1_,
+                                                               expert_sum_, g.n_latent, g.n_ff_exp, g.activation_clamp,
+                                                               stream_)) {
                     return false;
                 }
                 for (int idx : idxs) {
@@ -777,6 +789,25 @@ bool NemoSession::run_ffn(const Block& block, const uint16_t*& update, const uin
             }
         }
         if (!batched_ok) {
+            if (use_exl3) {
+                // the iq per-expert path cannot read type 166: count-1 batches, weight-scaled into expert_sum_
+                for (int order_index : prepared.order) {
+                    const ExpertStream::Ref& ref = prepared.refs[(size_t) order_index];
+                    const uint8_t* blob = expert_stream->device_blob(ref, stream_, err);
+                    if (blob == nullptr) return false;
+                    basalt::kernels::Relu2ExpertBatch one{};
+                    one.ptr[0] = blob;
+                    one.weight[0] = weights_host[order_index];
+                    one.count = 1;
+                    if (!basalt::kernels::exl3_moe_relu2_batch(el.gu_type, el.blob_bytes, one, latent_, exl3_scratch_,
+                                                               expert_sum_, g.n_latent, g.n_ff_exp, g.activation_clamp,
+                                                               stream_)) {
+                        err = "EXL3 per-expert fallback batch failed";
+                        return false;
+                    }
+                    if (!expert_stream->note_use(ref, stream_, err)) return false;
+                }
+            } else {
             for (int order_index : prepared.order) {
                 const ExpertStream::Ref& ref = prepared.refs[(size_t) order_index];
                 const uint8_t* blob = expert_stream->device_blob(ref, stream_, err);
@@ -789,12 +820,26 @@ bool NemoSession::run_ffn(const Block& block, const uint16_t*& update, const uin
                 nk::accumulate_fp32(expert_sum_, expert_y_all_ + (size_t) i * g.n_latent, weights_host[i], g.n_latent,
                                     stream_);
             }
+            }
         }
     } else {
         for (int i = 0; i < g.n_used; ++i) {
             if (!stream_expert(block, ids_host[i], err)) return false;
-            run_one_expert(expert_blob_dev_, expert_y_);
-            nk::accumulate_fp32(expert_sum_, expert_y_, weights_host[i], g.n_latent, stream_);
+            if (use_exl3) {
+                basalt::kernels::Relu2ExpertBatch one{};
+                one.ptr[0] = expert_blob_dev_;
+                one.weight[0] = weights_host[i];
+                one.count = 1;
+                if (!basalt::kernels::exl3_moe_relu2_batch(el.gu_type, el.blob_bytes, one, latent_, exl3_scratch_,
+                                                           expert_sum_, g.n_latent, g.n_ff_exp, g.activation_clamp,
+                                                           stream_)) {
+                    err = "EXL3 streamed expert batch failed";
+                    return false;
+                }
+            } else {
+                run_one_expert(expert_blob_dev_, expert_y_);
+                nk::accumulate_fp32(expert_sum_, expert_y_, weights_host[i], g.n_latent, stream_);
+            }
         }
     }
 
@@ -930,6 +975,15 @@ bool NemoSession::ensure_prefill_workspace(std::string& err) {
         const size_t o_mmq_tok = plan((size_t) kMmqMetaRing * kMmqGroupRows * 4);
         const size_t o_mmq_w = plan((size_t) kMmqMetaRing * kMmqGroupRows * 4);
 
+        // EXL3 packs: the grouped non-gated kernels' scratch and the device group-count int, only when the pack
+        // carries type-166 experts (the mmq expert buffers stay allocated either way: the dense mmq path shares them).
+        bool pack_exl3 = false;
+        for (const auto& elx : m_.pack().experts) {
+            if (basalt::kernels::cpu::exl3_supported(elx.gu_type)) { pack_exl3 = true; break; }
+        }
+        const size_t o_exl3_scratch = pack_exl3 ? plan(basalt::kernels::exl3_relu2_scratch_bytes(kMmqGroupRows, g.n_latent, g.n_ff_exp)) : 0;
+        const size_t o_exl3_ng = pack_exl3 ? plan(256) : 0;
+
         if (cudaMalloc(&pf_work_, total) != cudaSuccess) {
             (void) cudaGetLastError();
             pf_work_ = nullptr;
@@ -990,6 +1044,8 @@ bool NemoSession::ensure_prefill_workspace(std::string& err) {
         pf_mmq_bounds_dev_ = reinterpret_cast<int32_t*>(ptr_at(o_mmq_bounds));
         pf_mmq_tok_dev_ = reinterpret_cast<int32_t*>(ptr_at(o_mmq_tok));
         pf_mmq_w_dev_ = reinterpret_cast<float*>(ptr_at(o_mmq_w));
+        pf_exl3_scratch_ = pack_exl3 ? ptr_at(o_exl3_scratch) : nullptr;
+        pf_exl3_ng_ = pack_exl3 ? reinterpret_cast<int32_t*>(ptr_at(o_exl3_ng)) : nullptr;
 
         size_t htot = 0;
         auto hplan = [&](size_t bytes) -> size_t {
@@ -1007,6 +1063,7 @@ bool NemoSession::ensure_prefill_workspace(std::string& err) {
         const size_t ho_m_b = hplan((size_t) kMmqMetaRing * (kMmqGroupExp + 1) * 4);
         const size_t ho_m_t = hplan((size_t) kMmqMetaRing * kMmqGroupRows * 4);
         const size_t ho_m_w = hplan((size_t) kMmqMetaRing * kMmqGroupRows * 4);
+        const size_t ho_exl3_ng = hplan((size_t) kMmqMetaRing * 256);
         if (cudaMallocHost(&pf_host_pin_, htot) != cudaSuccess) {
             (void) cudaFree(pf_work_);
             pf_work_ = nullptr;
@@ -1024,6 +1081,7 @@ bool NemoSession::ensure_prefill_workspace(std::string& err) {
         pf_mmq_bounds_host_ = reinterpret_cast<int32_t*>(pf_host_pin_ + ho_m_b);
         pf_mmq_tok_host_ = reinterpret_cast<int32_t*>(pf_host_pin_ + ho_m_t);
         pf_mmq_w_host_ = reinterpret_cast<float*>(pf_host_pin_ + ho_m_w);
+        pf_exl3_ng_host_ = reinterpret_cast<int32_t*>(pf_host_pin_ + ho_exl3_ng);
 
         // Initialize identity dst index table [0..kMmqGroupRows-1] and MMQ context once.
         std::vector<int32_t> ident((size_t) kMmqGroupRows);
@@ -1457,6 +1515,8 @@ bool NemoSession::prefill_batch_chunk(const int32_t* tokens, int64_t pos0, int B
 
         const ExpertLayer& el = m_.pack().experts[(size_t) b];
         const uint64_t up_bytes = (uint64_t) g.n_ff_exp * ggml_row_bytes(el.gu_type, g.n_latent);
+        const bool use_exl3 = pf_exl3_scratch_ != nullptr && basalt::kernels::cpu::exl3_supported(el.gu_type) &&
+                              el.gu_type == el.d_type;
 
         std::unique_lock<std::mutex> lane(expert_stream->gate());
         const int n_uniq = (int) uniq_experts.size();
@@ -1471,7 +1531,77 @@ bool NemoSession::prefill_batch_chunk(const int32_t* tokens, int64_t pos0, int B
                 for (const auto& rr : prepared.refs) if (rr.filling) n_miss_tot++;
             }
 
-            if (use_mmq) {
+            auto exl3_flush_groups = [&](const std::vector<int>& ois) -> bool {
+                // EXL3 grouped experts: the same ring-slotted, group-chunked shape as the mmq flush, one launch
+                // sequence per chunk; rows written unweighted to pf_mmq_y_ and scatter-accumulated per token.
+                int pos_i = 0;
+                const int n_ois = (int) ois.size();
+                while (pos_i < n_ois) {
+                    const int slot = mmq_ring;
+                    mmq_ring = (mmq_ring + 1) & (kMmqMetaRing - 1);
+                    const void** h_pu = pf_mmq_ptrs_up_host_ + (size_t) slot * kMmqGroupExp;
+                    int32_t* h_bd = pf_mmq_bounds_host_ + (size_t) slot * (kMmqGroupExp + 1);
+                    int32_t* h_tk = pf_mmq_tok_host_ + (size_t) slot * kMmqGroupRows;
+                    float* h_wt = pf_mmq_w_host_ + (size_t) slot * kMmqGroupRows;
+                    int32_t* h_ng = pf_exl3_ng_host_ + (size_t) slot * 64;
+                    const void** d_pu = pf_mmq_ptrs_up_dev_ + (size_t) slot * kMmqGroupExp;
+                    int32_t* d_bd = pf_mmq_bounds_dev_ + (size_t) slot * (kMmqGroupExp + 1);
+                    int32_t* d_tk = pf_mmq_tok_dev_ + (size_t) slot * kMmqGroupRows;
+                    float* d_wt = pf_mmq_w_dev_ + (size_t) slot * kMmqGroupRows;
+
+                    int gn = 0;
+                    int gr = 0;
+                    h_bd[0] = 0;
+                    while (pos_i < n_ois && gn < kMmqGroupExp) {
+                        const int oi = ois[(size_t) pos_i];
+                        const int e = uniq_experts[(size_t) (start + oi)];
+                        const int m = exp_cnt[(size_t) e];
+                        if (gn > 0 && gr + m > kMmqGroupRows) break;
+                        const ExpertStream::Ref& ref = prepared.refs[(size_t) oi];
+                        const uint8_t* blob = expert_stream->device_blob(ref, stream_, err);
+                        if (blob == nullptr) return false;
+                        h_pu[gn] = blob;
+                        const int off = exp_off[(size_t) e];
+                        std::memcpy(h_tk + gr, etok_host + off, (size_t) m * 4);
+                        std::memcpy(h_wt + gr, ew_host + off, (size_t) m * 4);
+                        gr += m;
+                        gn++;
+                        h_bd[gn] = gr;
+                        pos_i++;
+                    }
+                    h_ng[0] = gn;
+                    if (cudaMemcpyAsync((void*) d_pu, h_pu, (size_t) gn * sizeof(const void*), cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+                        cudaMemcpyAsync(d_bd, h_bd, (size_t) (gn + 1) * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+                        cudaMemcpyAsync(d_tk, h_tk, (size_t) gr * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+                        cudaMemcpyAsync(d_wt, h_wt, (size_t) gr * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+                        cudaMemcpyAsync(pf_exl3_ng_, h_ng, 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+                        err = "EXL3 MoE metadata H2D upload failed";
+                        return false;
+                    }
+                    if (!basalt::kernels::exl3_moe_relu2_grouped(el.gu_type, (size_t) el.blob_bytes,
+                                                                 (const unsigned long long*) d_pu, d_bd, pf_exl3_ng_,
+                                                                 d_tk, gr, pf_latent_, pf_exl3_scratch_, pf_mmq_y_,
+                                                                 g.n_latent, g.n_ff_exp, g.activation_clamp, stream_)) {
+                        err = "EXL3 grouped MoE chunk failed";
+                        return false;
+                    }
+                    nk::scatter_accumulate_fp32_atomic(pf_expert_sum_, pf_mmq_y_, d_tk, d_wt, gr, g.n_latent, stream_);
+                }
+                return true;
+            };
+            if (use_exl3) {
+                std::vector<int> hit_ois, miss_ois;
+                hit_ois.reserve((size_t) cnt_b);
+                miss_ois.reserve((size_t) cnt_b);
+                for (int oi : prepared.order) {
+                    if (!prepared.refs[(size_t) oi].filling) hit_ois.push_back(oi);
+                    else miss_ois.push_back(oi);
+                }
+                if (!exl3_flush_groups(hit_ois) || !exl3_flush_groups(miss_ois)) return false;
+                for (int oi : prepared.order) {
+                    if (!expert_stream->note_use(prepared.refs[(size_t) oi], stream_, err)) return false;
+                }
+            } else if (use_mmq) {
                 // Execute hits first in batched INT8 Tensor-Core MMQ groups while misses DMA on copy_stream,
                 // then execute misses in batched MMQ groups.
                 auto flush_mmq_group = [&](const std::vector<int>& ois) -> bool {

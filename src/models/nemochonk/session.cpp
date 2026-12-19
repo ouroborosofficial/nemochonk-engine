@@ -4,6 +4,7 @@
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -235,6 +236,8 @@ bool NemoSession::init_device(std::string& err) {
     if (!carve((3072 / 32) * 36, (void**) &x_short_q8_1_, "the q8_1 shortcut activation buffer")) return false;
     if (!carve((768 / 32) * 36, (void**) &latent_q8_1_, "the q8_1 quantized latent buffer")) return false;
     if (!carve((size_t) g.n_used * (4096 / 32) * 36, (void**) &moe_h_q8_1_, "the batched MoE q8_1 hidden buffer")) return false;
+    if (!carve(basalt::kernels::exl3_relu2_scratch_bytes(g.n_used > 10 ? g.n_used : 10, g.n_latent, g.n_ff_exp),
+               (void**) &exl3_scratch_, "the EXL3 MoE batch scratch")) return false;
     if (!carve(12288 * 4, (void**) &dense_tmp_f32_, "the dense fp32 output scratch")) return false;
 
     if (!carve(12288 * 4, (void**) &ffn_h_pre_, "the dense FFN hidden preactivation")) return false;

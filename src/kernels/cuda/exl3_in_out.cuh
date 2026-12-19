@@ -298,5 +298,52 @@ __global__ void __launch_bounds__(kHad) exl3_out_accum_kernel(Relu2ExpertBatch b
     atomicAdd(expert_sum + i, v * batch.weight[e]);
 }
 
+
+// ---- NemoChonk non-gated relu^2 grouped (prefill) ------------------------------------------------------------------
+//
+// The multi-row shape of the above: entry e is one (token, expert) pair, entries grouped by expert in
+// [grp_start[g], grp_start[g+1]) with token ent_tok[e], exactly the shared in/rows kernels' plan.  The output rows
+// are written UNWEIGHTED to y[e]; the caller's scatter-accumulate applies the router weights per token.
+
+// h[e] = split of H (w2.suh * relu2(uv)), uv = H (w1 inner) * w1.svh.  Grid (n_ff / 128, rows), 128 threads.
+__global__ void __launch_bounds__(kHad) exl3_mid_relu2_grouped_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                      const int32_t* __restrict__ grp_start,
+                                                                      const int32_t* __restrict__ n_groups,
+                                                                      const float* __restrict__ up, ActRef ha,
+                                                                      size_t vec_off, int n_embd, int n_ff,
+                                                                      long long cap, float clamp) {
+    __shared__ float sm[kHad];
+    __shared__ float smax[4];
+    pdl_launch_dependents();
+    pdl_wait();
+    const int e = (int) blockIdx.y, g = group_of(grp_start, *n_groups, e);
+    if (g < 0) return;
+    const int tx = (int) threadIdx.x;
+    const int i = (int) blockIdx.x * kHad + tx;
+    const __half* vec = (const __half*) (grp_ptr[g] + vec_off);
+    const float uv = fwht128(up[(size_t) e * n_ff + i], sm, tx) * __half2float(vec[n_embd + i]);
+    const float c = __bfloat162float(__float2bfloat16(clamp * tanhf(uv / clamp)));
+    const float h = c > 0.0f ? c * c : 0.0f;
+    split128(fwht128(h * __half2float(vec[n_embd + n_ff + i]), sm, tx), smax, ha, (size_t) e, n_ff, (int) blockIdx.x,
+             tx);
+}
+
+// y[e][i] = H (w2 inner) * w2.svh, unweighted.  Grid (n_embd / 128, rows), 128 threads.
+__global__ void __launch_bounds__(kHad) exl3_out_relu2_grouped_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                      const int32_t* __restrict__ grp_start,
+                                                                      const int32_t* __restrict__ n_groups,
+                                                                      const float* __restrict__ dn,
+                                                                      float* __restrict__ y, size_t vec_off,
+                                                                      int n_embd, int n_ff) {
+    __shared__ float sm[kHad];
+    pdl_wait();
+    const int e = (int) blockIdx.y, g = group_of(grp_start, *n_groups, e);
+    if (g < 0) return;
+    const int tx = (int) threadIdx.x;
+    const int i = (int) blockIdx.x * kHad + tx;
+    const __half* vec = (const __half*) (grp_ptr[g] + vec_off);
+    y[(size_t) e * n_embd + i] = fwht128(dn[(size_t) e * n_embd + i], sm, tx) * __half2float(vec[n_embd + 2 * n_ff + i]);
+}
+
 }  // namespace
 }  // namespace basalt::kernels

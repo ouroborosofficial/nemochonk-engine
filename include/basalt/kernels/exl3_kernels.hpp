@@ -89,6 +89,15 @@ size_t exl3_relu2_scratch_bytes(int64_t cap, int64_t n_in, int64_t n_ff);
 bool exl3_moe_relu2_batch(int type, size_t blob_bytes, const Relu2ExpertBatch& batch, const float* x, void* scratch,
                           float* expert_sum, int64_t n_in, int64_t n_ff, float clamp, void* stream);
 
+/// The multi-row prefill shape of the above: `rows` (token, expert) entries grouped by expert in the device plan
+/// arrays (`grp_start` bounds, token `ent_tok[e]`, blob `grp_ptr[g]` per group), exactly the shared in/rows
+/// kernels' plan.  Output rows are written UNWEIGHTED to y[e * n_in ..]; the caller scatter-accumulates the
+/// router weights per token.  `scratch` is exl3_relu2_scratch_bytes(rows_cap, n_in, n_ff).
+bool exl3_moe_relu2_grouped(int type, size_t blob_bytes, const unsigned long long* grp_ptr,
+                            const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok, int64_t rows,
+                            const float* x, void* scratch, float* y, int64_t n_in, int64_t n_ff, float clamp,
+                            void* stream);
+
 /// One expert blob's gate and up in the original basis as fp16, interleaved as the prompt path reads them: row 2r =
 /// gate row r, row 2r+1 = up row r, n_embd values each.
 void exl3_dequant_gu_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream);

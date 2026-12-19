@@ -175,6 +175,7 @@ private:
     uint8_t* x_short_q8_1_ = nullptr;      // 3072/32 blocks x 36 B = 3,456 B (fused shortcut wide_read)
     uint8_t* latent_q8_1_ = nullptr;       // 768/32 blocks x 36 B = 864 B (preserved across mixer overlap)
     uint8_t* moe_h_q8_1_ = nullptr;        // 10 * (4096/32) blocks x 36 B = 46,080 B (batched MoE hidden q8_1)
+    uint8_t* exl3_scratch_ = nullptr;        // exl3_relu2_scratch_bytes(10, 768, 4096) EXL3 expert batch scratch
     float* dense_tmp_f32_ = nullptr;       // up to 12288 fp32 values
 
     float* ffn_h_pre_ = nullptr;           // up to [12288]
@@ -260,6 +261,8 @@ private:
     float* pf_latent_ = nullptr;
     uint8_t* pf_latent_q8_ = nullptr;
     float* pf_expert_sum_ = nullptr;
+    uint8_t* pf_exl3_scratch_ = nullptr;   // EXL3 grouped expert scratch (EXL3 packs only)
+    int32_t* pf_exl3_ng_ = nullptr;          // device group-count int for the EXL3 grouped plan
     float* pf_ffn_h_ = nullptr;
     uint8_t* pf_e_in_q8_ = nullptr;
     float* pf_e_h_ = nullptr;
@@ -292,6 +295,7 @@ private:
     int32_t* pf_mmq_bounds_host_ = nullptr;
     int32_t* pf_mmq_tok_host_ = nullptr;
     float* pf_mmq_w_host_ = nullptr;
+    int32_t* pf_exl3_ng_host_ = nullptr;     // pinned per-ring-slot group counts for the EXL3 grouped plan
 
     // ---- Speculative decoding (T=2..8 batched verify + GDP rollback + native 1-layer repeated MTP) ----
     static constexpr int kMaxSpecWindow = 8;

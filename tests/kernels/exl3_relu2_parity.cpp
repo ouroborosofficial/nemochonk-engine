@@ -197,6 +197,71 @@ std::vector<float> gpu_batch(const std::vector<std::vector<uint8_t>>& blobs, con
     return out;
 }
 
+
+// one grouped launch over device blobs: groups of rows, row r reading token tok[r] of xs and expert blob of its
+// group; returns the unweighted y rows
+std::vector<float> gpu_grouped(const std::vector<std::vector<uint8_t>>& blobs, const std::vector<int>& group_of_row,
+                               const std::vector<int>& tok, const std::vector<std::vector<float>>& xs,
+                               size_t scratch_bytes) {
+    const BlobGeo g = geo();
+    const int rows = (int) group_of_row.size();
+    int ng = 0;
+    for (int gr : group_of_row) ng = std::max(ng, gr + 1);
+    std::vector<int> start((size_t) ng + 1, 0);
+    for (int r = 0; r < rows; ++r) start[(size_t) group_of_row[(size_t) r] + 1]++;
+    for (int i = 1; i <= ng; ++i) start[(size_t) i] += start[(size_t) i - 1];
+
+    std::vector<uint8_t*> dev((size_t) ng);
+    std::vector<unsigned long long> hptr((size_t) ng);
+    for (int i = 0; i < ng; ++i) {
+        CK(cudaMalloc(&dev[(size_t) i], g.bytes));
+        CK(cudaMemcpy(dev[(size_t) i], blobs[(size_t) i].data(), g.bytes, cudaMemcpyHostToDevice));
+        hptr[(size_t) i] = (unsigned long long) dev[(size_t) i];
+    }
+    const int ntok = (int) xs.size();
+    float* dx = nullptr;
+    CK(cudaMalloc(&dx, (size_t) ntok * NE * 4));
+    for (int t = 0; t < ntok; ++t)
+        CK(cudaMemcpy(dx + (size_t) t * NE, xs[(size_t) t].data(), NE * 4, cudaMemcpyHostToDevice));
+
+    unsigned long long* dptr = nullptr;
+    int32_t* dstart = nullptr;
+    int32_t* dng = nullptr;
+    int32_t* dtok = nullptr;
+    float* dy = nullptr;
+    void* dsc = nullptr;
+    CK(cudaMalloc(&dptr, (size_t) ng * 8));
+    CK(cudaMalloc(&dstart, (size_t) (ng + 1) * 4));
+    CK(cudaMalloc(&dng, 4));
+    CK(cudaMalloc(&dtok, (size_t) rows * 4));
+    CK(cudaMalloc(&dy, (size_t) rows * NE * 4));
+    CK(cudaMalloc(&dsc, scratch_bytes));
+    CK(cudaMemcpy(dptr, hptr.data(), (size_t) ng * 8, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dstart, start.data(), (size_t) (ng + 1) * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dng, &ng, 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dtok, tok.data(), (size_t) rows * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemset(dy, 0, (size_t) rows * NE * 4));
+    const bool ok = k::exl3_moe_relu2_grouped(kType, g.bytes, dptr, dstart, dng, dtok, rows, dx, dsc, dy, NE, NF,
+                                              kClamp, nullptr);
+    if (!ok) {
+        std::fprintf(stderr, "exl3_moe_relu2_grouped returned false\n");
+        std::exit(1);
+    }
+    CK(cudaGetLastError());
+    CK(cudaDeviceSynchronize());
+    std::vector<float> out((size_t) rows * NE);
+    CK(cudaMemcpy(out.data(), dy, (size_t) rows * NE * 4, cudaMemcpyDeviceToHost));
+    for (int i = 0; i < ng; ++i) CK(cudaFree(dev[(size_t) i]));
+    CK(cudaFree(dx));
+    CK(cudaFree(dptr));
+    CK(cudaFree(dstart));
+    CK(cudaFree(dng));
+    CK(cudaFree(dtok));
+    CK(cudaFree(dy));
+    CK(cudaFree(dsc));
+    return out;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -310,6 +375,40 @@ int main(int argc, char** argv) {
         char what[64];
         std::snprintf(what, sizeof what, "expert %d solo, batch 10", m);
         report(what, err_of(out10, ref));
+    }
+
+    // (d) the grouped prefill shape: 3 experts, 6 rows over 4 distinct tokens, unweighted rows out
+    {
+        std::vector<std::vector<float>> xs(4, std::vector<float>((size_t) NE));
+        std::vector<std::vector<double>> xd(4, std::vector<double>((size_t) NE));
+        for (int t = 0; t < 4; ++t) {
+            for (int i = 0; i < NE; ++i) xs[(size_t) t][(size_t) i] = nd(rng) * (float) (t + 1) * 0.5f;
+            xs[(size_t) t][(size_t) (100 * t + 37)] = 40.f + 10.f * (float) t;   // a dominant component per token
+            for (int i = 0; i < NE; ++i) xd[(size_t) t][(size_t) i] = (double) xs[(size_t) t][(size_t) i];
+        }
+        // groups: expert0 rows0-1, expert2 rows2-4, expert5 row5 (group_of_row must be nondecreasing)
+        const std::vector<int> grp = {0, 0, 1, 1, 1, 2};
+        const std::vector<int> tok = {0, 3, 1, 2, 0, 2};
+        const std::vector<int> exp_of_grp = {0, 2, 5};
+        std::vector<std::vector<uint8_t>> gblobs(3);
+        for (int i = 0; i < 3; ++i) gblobs[(size_t) i] = blobs[(size_t) exp_of_grp[(size_t) i]];
+        const std::vector<float> yrows = gpu_grouped(gblobs, grp, tok, xs, scratch_bytes);
+        double worst_rel = 0, worst_maxrel = 0;
+        size_t nonfinite = 0;
+        for (int r = 0; r < 6; ++r) {
+            std::vector<double> ref((size_t) NE);
+            reference_one(gblobs[(size_t) grp[(size_t) r]].data(), xd[(size_t) tok[(size_t) r]].data(), ref.data());
+            std::vector<float> out(yrows.begin() + (size_t) r * NE, yrows.begin() + (size_t) (r + 1) * NE);
+            const Err e = err_of(out, ref);
+            worst_rel = std::max(worst_rel, e.rel);
+            worst_maxrel = std::max(worst_maxrel, e.max_rel);
+            nonfinite += e.nonfinite;
+        }
+        Err agg;
+        agg.rel = worst_rel;
+        agg.max_rel = worst_maxrel;
+        agg.nonfinite = nonfinite;
+        report("grouped 3x2 rows, worst row", agg);
     }
 
     std::printf(fails == 0 ? "exl3_relu2_parity: PASS\n" : "exl3_relu2_parity: %d FAILURES\n", fails);

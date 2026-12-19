@@ -344,6 +344,59 @@ bool exl3_moe_relu2_batch(int type, size_t blob_bytes, const Relu2ExpertBatch& b
     return true;
 }
 
+bool exl3_moe_relu2_grouped(int type, size_t blob_bytes, const unsigned long long* grp_ptr,
+                            const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok, int64_t rows,
+                            const float* x, void* scratch, float* y, int64_t n_in, int64_t n_ff, float clamp,
+                            void* stream) {
+    if (rows <= 0) return true;
+    if (!cpu::exl3_supported(type) || rows > 4096 || n_in <= 0 || n_ff <= 0 || n_in % kHad != 0 || n_ff % kHad != 0)
+        return false;
+    const size_t trellis = cpu::exl3_matrix_bytes(type, n_in, n_ff);
+    const size_t vec_bytes = 4 * (size_t) (n_in + n_ff);
+    if (trellis == 0 || blob_bytes < 2 * trellis + vec_bytes) return false;
+    const size_t vec_off = blob_bytes - vec_bytes;
+    cudaStream_t s = (cudaStream_t) stream;
+    const int ne = (int) n_in, nf = (int) n_ff;
+    const size_t f = sizeof(float);
+    uint8_t* p = (uint8_t*) scratch;
+    auto take = [&](size_t bytes) {
+        uint8_t* r = p;
+        p += al256(bytes);
+        return r;
+    };
+    // The first four carves mirror exl3_moe_relu2_batch's plan arrays (unused here: the caller's plan is device
+    // memory already); the scratch sizing function covers both shapes.
+    p += al256(8 * (size_t) rows) + al256(4 * ((size_t) rows + 1)) + al256(4) + al256(4 * (size_t) rows);
+    auto split = [&](size_t nrows, int n) {
+        ActRef r;
+        r.hi = (__half*) take(nrows * (size_t) n * sizeof(__half));
+        r.lo = (__half*) take(nrows * (size_t) n * sizeof(__half));
+        r.inv = (float*) take(nrows * (size_t) (n / kHad) * f);
+        return r;
+    };
+    const ActRef xa = split((size_t) rows, ne);
+    float* up = (float*) take((size_t) rows * (size_t) nf * f);
+    const ActRef ha = split((size_t) rows, nf);
+    float* dn = (float*) take((size_t) rows * (size_t) ne * f);
+    const unsigned cr = (unsigned) rows;
+    const int k2 = cpu::exl3_k2(type);
+
+    // grid x = ne / kHad only, so the shared in kernel's matrix index m is always 0: the w1 transform alone.
+    exl3_in_kernel<<<dim3((unsigned) (ne / kHad), cr), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa,
+                                                                     vec_off, nullptr, ne, nf, rows);
+    PdlScope pdl(true);
+    RowsArgs a{grp_ptr, grp_start, n_groups, xa, up, 0, 0, rows, 1, ne, nf};
+    launch_rows(k2, dim3((unsigned) (nf / 16), cr), s, a);
+    launch_pdl(exl3_mid_relu2_grouped_kernel, dim3((unsigned) (nf / kHad), cr), dim3(kHad), 0, s, grp_ptr, grp_start,
+               n_groups, (const float*) up, ha, vec_off, ne, nf, rows, clamp);
+    RowsArgs d{grp_ptr, grp_start, n_groups, ha, dn, trellis, 0, rows, 1, nf, ne};
+    launch_rows(k2, dim3((unsigned) (ne / 16), cr), s, d);
+    launch_pdl(exl3_out_relu2_grouped_kernel, dim3((unsigned) (ne / kHad), cr), dim3(kHad), 0, s, grp_ptr, grp_start,
+               n_groups, (const float*) dn, y, vec_off, ne, nf);
+    check("exl3_moe_relu2_grouped");
+    return true;
+}
+
 void exl3_dequant_gu_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream) {
     exl3_dequant_gu_f16_multi(L, &blob, &dst, 1, stream);
 }
