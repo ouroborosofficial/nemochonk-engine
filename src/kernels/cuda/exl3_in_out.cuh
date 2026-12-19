@@ -362,7 +362,7 @@ __global__ void exl3_relu2_gb_plan_kernel(Relu2ExpertGroupBatch batch, unsigned 
         for (int g = 0; g <= batch.n_experts; ++g) start[g] = batch.start[g];
         for (int e = 0; e < batch.start[batch.n_experts]; ++e) tok[e] = batch.tok[e];
     }
-    if (i < batch.n_experts) ptr[i] = (unsigned long long) batch.ptr[i];
+    for (int g = i; g < batch.n_experts; g += 32) ptr[g] = (unsigned long long) batch.ptr[g];
 }
 
 // expert_sum[tok[e] * n_embd + i] += weight[e] * (H (w2 inner) * w2.svh)[i].  Grid (n_embd / 128, pairs), 128 threads.

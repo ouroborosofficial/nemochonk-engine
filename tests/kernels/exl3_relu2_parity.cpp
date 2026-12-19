@@ -301,6 +301,60 @@ void cpu_pipeline_one(const uint8_t* blob, const float* x, float* y) {
 
 }  // namespace
 
+
+// one gb launch over device blobs: the verify shape — (token, expert) pairs grouped by expert, the output
+// weight-accumulated into T token rows.  experts list the blob index per group slot (repetition allowed: it exercises
+// the >32-expert plan loop); grp_tok[g] the token indices of group g.
+std::vector<float> gpu_gb(const std::vector<std::vector<uint8_t>>& blobs, const std::vector<int>& experts,
+                          const std::vector<std::vector<int>>& grp_tok,
+                          const std::vector<std::vector<float>>& grp_w, const std::vector<std::vector<float>>& xs,
+                          size_t scratch_bytes) {
+    const BlobGeo g = geo();
+    const int T = (int) xs.size();
+    k::Relu2ExpertGroupBatch batch{};
+    const int ng = (int) experts.size();
+    std::vector<uint8_t*> dev((size_t) ng);
+    int gp = 0;
+    for (int gi = 0; gi < ng; ++gi) {
+        CK(cudaMalloc(&dev[(size_t) gi], g.bytes));
+        CK(cudaMemcpy(dev[(size_t) gi], blobs[(size_t) experts[(size_t) gi]].data(), g.bytes, cudaMemcpyHostToDevice));
+        batch.ptr[gi] = dev[(size_t) gi];
+        batch.start[gi] = (uint8_t) gp;
+        for (size_t u = 0; u < grp_tok[(size_t) gi].size(); ++u) {
+            batch.tok[gp] = (uint8_t) grp_tok[(size_t) gi][u];
+            batch.weight[gp] = grp_w[(size_t) gi][u];
+            ++gp;
+        }
+    }
+    batch.start[ng] = (uint8_t) gp;
+    batch.n_experts = ng;
+    float* dx = nullptr;
+    float* dsum = nullptr;
+    void* dsc = nullptr;
+    CK(cudaMalloc(&dx, (size_t) T * NE * 4));
+    CK(cudaMalloc(&dsum, (size_t) T * NE * 4));
+    CK(cudaMalloc(&dsc, scratch_bytes));
+    std::vector<float> xflat((size_t) T * NE);
+    for (int t = 0; t < T; ++t)
+        std::copy(xs[(size_t) t].begin(), xs[(size_t) t].end(), xflat.begin() + (size_t) t * NE);
+    CK(cudaMemcpy(dx, xflat.data(), (size_t) T * NE * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemset(dsum, 0, (size_t) T * NE * 4));
+    const bool ok = k::exl3_moe_relu2_gb(kType, g.bytes, batch, dx, dsc, dsum, NE, NF, kClamp, nullptr);
+    if (!ok) {
+        std::fprintf(stderr, "exl3_moe_relu2_gb returned false\n");
+        std::exit(1);
+    }
+    CK(cudaGetLastError());
+    CK(cudaDeviceSynchronize());
+    std::vector<float> out((size_t) T * NE);
+    CK(cudaMemcpy(out.data(), dsum, (size_t) T * NE * 4, cudaMemcpyDeviceToHost));
+    for (int gi = 0; gi < ng; ++gi) CK(cudaFree(dev[(size_t) gi]));
+    CK(cudaFree(dx));
+    CK(cudaFree(dsum));
+    CK(cudaFree(dsc));
+    return out;
+}
+
 int main(int argc, char** argv) {
     const BlobGeo g = geo();
     std::printf("exl3_relu2_parity: trellis %zu vec_off %zu blob %zu\n", g.trellis, g.vec_off, g.bytes);
@@ -462,6 +516,60 @@ int main(int argc, char** argv) {
         report(what, err_of(out, ref), 5e-3, 1e-1);
     }
 
+    // (f) the verify shape: weighted (token, expert) pairs accumulated into per-token rows.  Two configs: 6 experts
+    // with an empty one (9 pairs), and 40 experts over repeated blobs at exactly kMaxPairs (80) — the latter
+    // exercises the plan kernel's strided pointer loop beyond one warp.
+    {
+        std::vector<std::vector<float>> xs(4, std::vector<float>((size_t) NE));
+        std::vector<std::vector<double>> xd(4, std::vector<double>((size_t) NE));
+        for (int t = 0; t < 4; ++t) {
+            for (int i = 0; i < NE; ++i) xs[(size_t) t][(size_t) i] = nd(rng) * (float) (t + 1) * 0.5f;
+            xs[(size_t) t][(size_t) (100 * t + 37)] = 40.f + 10.f * (float) t;
+            for (int i = 0; i < NE; ++i) xd[(size_t) t][(size_t) i] = (double) xs[(size_t) t][(size_t) i];
+        }
+        auto check_gb = [&](const char* what, const std::vector<int>& experts,
+                            const std::vector<std::vector<int>>& grp_tok,
+                            const std::vector<std::vector<float>>& grp_w) {
+            const size_t sc = k::exl3_relu2_scratch_bytes(80, NE, NF);
+            const std::vector<float> out = gpu_gb(blobs, experts, grp_tok, grp_w, xs, sc);
+            std::vector<std::vector<double>> ref(4, std::vector<double>((size_t) NE, 0.0));
+            for (size_t gi = 0; gi < experts.size(); ++gi) {
+                for (size_t u = 0; u < grp_tok[gi].size(); ++u) {
+                    const int t = grp_tok[gi][u];
+                    std::vector<double> y((size_t) NE);
+                    reference_one(blobs[(size_t) experts[gi]].data(), xd[(size_t) t].data(), y.data());
+                    for (int i = 0; i < NE; ++i) ref[(size_t) t][(size_t) i] += (double) grp_w[gi][u] * y[(size_t) i];
+                }
+            }
+            double worst_rel = 0, worst_maxrel = 0;
+            size_t nonfinite = 0;
+            for (int t = 0; t < 4; ++t) {
+                std::vector<float> row(out.begin() + (size_t) t * NE, out.begin() + (size_t) (t + 1) * NE);
+                const Err e = err_of(row, ref[(size_t) t]);
+                worst_rel = std::max(worst_rel, e.rel);
+                worst_maxrel = std::max(worst_maxrel, e.max_rel);
+                nonfinite += e.nonfinite;
+            }
+            Err agg;
+            agg.rel = worst_rel;
+            agg.max_rel = worst_maxrel;
+            agg.nonfinite = nonfinite;
+            report(what, agg);
+        };
+        check_gb("gb 6 experts, 9 pairs, one empty",
+                 {0, 1, 2, 3, 4, 5},
+                 {{0, 2}, {1}, {0, 1, 2, 3}, {}, {3}, {0, 1}},
+                 {{0.15f, 0.11f}, {0.2f}, {0.09f, 0.07f, 0.13f, 0.05f}, {}, {0.18f}, {0.06f, 0.14f}});
+        std::vector<int> ex40(40);
+        std::vector<std::vector<int>> tok40(40);
+        std::vector<std::vector<float>> w40(40);
+        for (int gi = 0; gi < 40; ++gi) {
+            ex40[(size_t) gi] = gi % 10;
+            tok40[(size_t) gi] = {gi % 4, (gi + 1) % 4};
+            w40[(size_t) gi] = {0.05f + 0.003f * (float) gi, 0.04f + 0.002f * (float) gi};
+        }
+        check_gb("gb 40 experts, 80 pairs (kMaxPairs boundary)", ex40, tok40, w40);
+    }
     std::printf(fails == 0 ? "exl3_relu2_parity: PASS\n" : "exl3_relu2_parity: %d FAILURES\n", fails);
     return fails == 0 ? 0 : 1;
 }
