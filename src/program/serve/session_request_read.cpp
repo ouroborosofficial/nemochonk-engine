@@ -252,6 +252,14 @@ Flow SessionRequest::read_to(int64_t to) {
                 rt_.session().prefill_beside_rows(), one_part, rt_.session().prefill_alone_min_rows());
             const int grid = gs.grid;
             const int64_t end = gs.end;
+            static const bool kGridDiag = []() {
+                const char* v = std::getenv("BASALT_BESIDE_DIAG");
+                return v != nullptr && v[0] != '\0' && v[0] != '0';
+            }();
+            if (kGridDiag)
+                basalt::log::info("basalt beside", "grid decision: gridded=%d batch_running=%d slot_idle=%d batch_on=%d grid=%d beside=%d between=%d rows=%lld",
+                                  (int) gridded, (int) batch_running, (int) slot_idle, (int) rt_.batch_on(),
+                                  grid, (int) gs.beside, (int) gs.between, (long long) (end - at));
             basalt::model::PrefillRequest pr;
             pr.tokens = ids32.data() + at;
             pr.n_tokens = (int) (end - at);
@@ -379,7 +387,11 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
         res = ses.prefill_chunk(req);
         done.store(true, std::memory_order_release);
     });
-    basalt::model::batch_capture_held().store(true);
+    static const bool kNoHold = []() {
+        const char* v = std::getenv("BASALT_BESIDE_NOHOLD");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    if (!kNoHold) basalt::model::batch_capture_held().store(true);
     struct Release {
         ~Release() { basalt::model::batch_capture_held().store(false); }
     } release;
@@ -387,23 +399,53 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     auto& credit = basalt::model::beside_credit();
     credit.store(basalt::model::step_tokens(rt_.last_round_rows));
     basalt::model::beside_waiting().store(false);
+    static const bool kBesideDiag = []() {
+        const char* v = std::getenv("BASALT_BESIDE_DIAG");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    const auto diag_t0 = std::chrono::steady_clock::now();
+    int diag_rounds = 0, diag_ready_false = 0, diag_gated = 0;
+    double diag_last_log = 0;
     while (!done.load(std::memory_order_acquire)) {
         if (!failed && rt_.read_window_ready()) {
             // the next round once the chunk has spent most of this step's share (or waits for credit): its last slices
             // overlap the round
             if (!basalt::model::beside_waiting().load(std::memory_order_acquire) &&
                 credit.load(std::memory_order_acquire) > basalt::model::step_tokens(rt_.last_round_rows) / 4) {
+                ++diag_gated;
+                if (kBesideDiag) {
+                    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - diag_t0).count();
+                    if (now - diag_last_log > 2.0) {
+                        diag_last_log = now;
+                        basalt::log::info("basalt beside", "t=%.1f gated: credit=%lld waiting=%d rounds=%d rows=%lld",
+                                          now, (long long) credit.load(), (int) basalt::model::beside_waiting().load(),
+                                          diag_rounds, (long long) rt_.last_round_rows);
+                    }
+                }
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
                 continue;
             }
             if (!rt_.next_batch_window()) failed = true;
+            else ++diag_rounds;
             credit.fetch_add(basalt::model::step_tokens(rt_.last_round_rows));
             basalt::core::progress_beat();
         } else {
+            ++diag_ready_false;
+            if (kBesideDiag) {
+                const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - diag_t0).count();
+                if (now - diag_last_log > 2.0) {
+                    diag_last_log = now;
+                    basalt::log::info("basalt beside", "t=%.1f NOT-READY: credit=%lld rounds=%d readyfalse=%d",
+                                      now, (long long) credit.load(), diag_rounds, diag_ready_false);
+                }
+            }
             credit.store(INT64_MAX / 2);   // nothing decodes: the chunk runs on unpaced
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
     }
+    if (kBesideDiag)
+        basalt::log::info("basalt beside", "read done: rounds=%d gated=%d readyfalse=%d",
+                          diag_rounds, diag_gated, diag_ready_false);
     worker.join();
     credit.store(0);
     if (const int64_t k = reached.load(); k >= 0) runtime_.pp_reached = std::max(runtime_.pp_reached, k);

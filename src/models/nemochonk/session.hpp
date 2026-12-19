@@ -39,6 +39,11 @@ public:
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    // Serving grid of a batch admission read beside decode windows: 4x the internal chunk width so a slice's credit
+    // cost (one per row) spans at least two of the serving layer's 2048-token step budgets — with slices at or below
+    // one budget the credit never depletes within a slice, the re-seed at each slice's start resets the deficit, and
+    // the windows' rounds never run (decode starves for the whole read). The internal chunking stays kPrefillMaxB.
+    int prefill_window_rows() const override { return 4 * kPrefillMaxB; }
     bool prefill_mixed_images() const override { return m_.vision_enabled(); }
     int prefill_mixed_chunk_rows() const override { return kPrefillMaxB; }
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
