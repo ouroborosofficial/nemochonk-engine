@@ -345,5 +345,44 @@ __global__ void __launch_bounds__(kHad) exl3_out_relu2_grouped_kernel(const unsi
     y[(size_t) e * n_embd + i] = fwht128(dn[(size_t) e * n_embd + i], sm, tx) * __half2float(vec[n_embd + 2 * n_ff + i]);
 }
 
+
+// ---- NemoChonk non-gated relu^2 verify shape (Relu2ExpertGroupBatch) ------------------------------------------------
+//
+// The speculative-verify contract of iq_moe_relu2_grouped: (token, expert) pairs grouped by expert, the output
+// weight-accumulated into expert_sum rows BY TOKEN.  in/rows/mid are the grouped kernels unchanged; the output
+// kernel atomically accumulates into the pair's token row.
+
+// The batch's grouped-plan arrays: pair e of group g reads token tok[e]; ng = n_experts.
+__global__ void exl3_relu2_gb_plan_kernel(Relu2ExpertGroupBatch batch, unsigned long long* __restrict__ ptr,
+                                          int32_t* __restrict__ start, int32_t* __restrict__ ng,
+                                          int32_t* __restrict__ tok) {
+    const int i = (int) threadIdx.x;
+    if (i == 0) {
+        ng[0] = batch.n_experts;
+        for (int g = 0; g <= batch.n_experts; ++g) start[g] = batch.start[g];
+        for (int e = 0; e < batch.start[batch.n_experts]; ++e) tok[e] = batch.tok[e];
+    }
+    if (i < batch.n_experts) ptr[i] = (unsigned long long) batch.ptr[i];
+}
+
+// expert_sum[tok[e] * n_embd + i] += weight[e] * (H (w2 inner) * w2.svh)[i].  Grid (n_embd / 128, pairs), 128 threads.
+__global__ void __launch_bounds__(kHad) exl3_out_relu2_gb_kernel(Relu2ExpertGroupBatch batch,
+                                                                 const unsigned long long* __restrict__ grp_ptr,
+                                                                 const int32_t* __restrict__ grp_start,
+                                                                 const int32_t* __restrict__ n_groups,
+                                                                 const float* __restrict__ dn,
+                                                                 float* __restrict__ expert_sum, size_t vec_off,
+                                                                 int n_embd, int n_ff) {
+    __shared__ float sm[kHad];
+    pdl_wait();
+    const int e = (int) blockIdx.y, g = group_of(grp_start, *n_groups, e);
+    if (g < 0) return;
+    const int tx = (int) threadIdx.x;
+    const int i = (int) blockIdx.x * kHad + tx;
+    const __half* vec = (const __half*) (grp_ptr[g] + vec_off);
+    const float v = fwht128(dn[(size_t) e * n_embd + i], sm, tx) * __half2float(vec[n_embd + 2 * n_ff + i]);
+    atomicAdd(expert_sum + (size_t) batch.tok[e] * n_embd + i, v * batch.weight[e]);
+}
+
 }  // namespace
 }  // namespace basalt::kernels

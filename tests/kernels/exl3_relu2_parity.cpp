@@ -262,6 +262,43 @@ std::vector<float> gpu_grouped(const std::vector<std::vector<uint8_t>>& blobs, c
     return out;
 }
 
+
+// the CPU pool's exact single-threaded pipeline (cpu_moe.cpp drain sequence): prep with w1.suh, rows of w1,
+// finish + relu^2 + prep with w2.suh, rows of w2, finish, into y — the numerics the hybrid path will produce
+void cpu_pipeline_one(const uint8_t* blob, const float* x, float* y) {
+    const BlobGeo g = geo();
+    const cpu::Exl3Isa isa = cpu::exl3_isa_ok(cpu::Exl3Isa::avx512)   ? cpu::Exl3Isa::avx512
+                             : cpu::exl3_isa_ok(cpu::Exl3Isa::avx2) ? cpu::Exl3Isa::avx2
+                                                                    : cpu::Exl3Isa::scalar;
+    const uint8_t* vec = blob + g.vec_off;
+    cpu::Exl3Act a1{}, a2{};
+    std::vector<float> uv((size_t) NF);
+    cpu::exl3_prep(isa, x, vec, NE, a1);
+    {
+        const cpu::Exl3Act* ap[1] = {&a1};
+        float* outp[1] = {uv.data()};
+        cpu::exl3_rows(isa, kType, blob, NE, ap, 1, outp, 0, NF);
+    }
+    cpu::exl3_finish(isa, uv.data(), vec + 2 * NE, 0, NF);
+    for (int i = 0; i < NF; ++i) {
+        const float v = uv[(size_t) i];
+        if (v <= 0.0f) uv[(size_t) i] = 0.0f;
+        else {
+            const float c = bf16_round(kClamp * tanhf(v / kClamp));
+            uv[(size_t) i] = c * c;
+        }
+    }
+    cpu::exl3_prep(isa, uv.data(), vec + 2 * (NE + NF), NF, a2);
+    std::vector<float> yy((size_t) NE);
+    {
+        const cpu::Exl3Act* ap[1] = {&a2};
+        float* outp[1] = {yy.data()};
+        cpu::exl3_rows(isa, kType, blob + g.trellis, NF, ap, 1, outp, 0, NE);
+    }
+    cpu::exl3_finish(isa, yy.data(), vec + 2 * (NE + NF) + 2 * NF, 0, NE);
+    for (int i = 0; i < NE; ++i) y[i] = yy[(size_t) i];
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -409,6 +446,20 @@ int main(int argc, char** argv) {
         agg.max_rel = worst_maxrel;
         agg.nonfinite = nonfinite;
         report("grouped 3x2 rows, worst row", agg);
+    }
+
+    // (e) the CPU hybrid pipeline's exact numerics, per expert
+    for (int m = 0; m < 3; ++m) {
+        std::vector<double> ref((size_t) NE);
+        reference_one(blobs[(size_t) m].data(), x.data(), ref.data());
+        std::vector<float> out((size_t) NE);
+        cpu_pipeline_one(blobs[(size_t) m].data(), xf.data(), out.data());
+        char what[64];
+        std::snprintf(what, sizeof what, "cpu pipeline, expert %d", m);
+        // the CPU rows path quantizes the activations to int16 per 128-block (its speed design, shared with
+        // deepseek41's production experts): the canonical exl3_cpu_parity tolerance is rel 1e-3 PER MATRIX, and the
+        // two chained matrices plus the relu^2 boundary sensitivity compound to a few times that here.
+        report(what, err_of(out, ref), 5e-3, 1e-1);
     }
 
     std::printf(fails == 0 ? "exl3_relu2_parity: PASS\n" : "exl3_relu2_parity: %d FAILURES\n", fails);

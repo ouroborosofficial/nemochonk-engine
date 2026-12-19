@@ -4,6 +4,7 @@
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/nemochonk/cpu_moe.hpp"
@@ -90,6 +91,9 @@ bool NemoSession::ensure_spec_workspace(std::string& err) {
     if (!alloc_dev((void**) &spec_x_final_q8_, (size_t) B * (size_t) (g.n_embd / 32) * 36, "spec x_final_q8")) return false;
     if (!alloc_dev((void**) &spec_cpu_sum_dev_, (size_t) B * (size_t) g.n_latent * sizeof(float), "spec cpu sum")) return false;
     if (!alloc_dev((void**) &spec_picks_dev_, (size_t) B * sizeof(int32_t), "spec picks")) return false;
+    if (!alloc_dev((void**) &spec_exl3_scratch_, basalt::kernels::exl3_relu2_scratch_bytes(
+                       basalt::kernels::Relu2ExpertGroupBatch::kMaxPairs, g.n_latent, g.n_ff_exp),
+                   "spec EXL3 expert scratch")) return false;
 
     if (cudaHostAlloc((void**) &spec_latents_host_, (size_t) B * (size_t) g.n_latent * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &spec_cpu_sum_host_, (size_t) kSpecH2DRing * (size_t) B * (size_t) g.n_latent * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
@@ -528,6 +532,7 @@ bool NemoSession::forward_multi_batch(NemoSession* const* sess, const model::Dec
         }
         const ExpertLayer& el = m_.pack().experts[(size_t) b];
         const uint64_t up_bytes = (uint64_t) g.n_ff_exp * ggml_row_bytes(el.gu_type, g.n_latent);
+        const bool use_exl3 = basalt::kernels::cpu::exl3_supported(el.gu_type) && el.gu_type == el.d_type;
         const int n_uniq = (int) uniq_experts.size();
 
         auto run_gpu_grouped = [&](const int* idx_list, const ExpertStream::Ref* refs, int n_items) -> bool {
@@ -560,9 +565,14 @@ bool NemoSession::forward_multi_batch(NemoSession* const* sess, const model::Dec
                 }
                 if (!grouped_ok || gb.n_experts == 0) { grouped_ok = false; break; }
                 gb.start[gb.n_experts] = (uint8_t) gp;
-                if (!basalt::kernels::iq_moe_relu2_grouped(el.gu_type, el.d_type, gb, pf_latent_q8_,
-                                                           pf_e_h_q8_, pf_expert_sum_,
-                                                           g.n_latent, g.n_ff_exp, g.activation_clamp, stream_)) {
+                const bool gb_ok = use_exl3
+                    ? basalt::kernels::exl3_moe_relu2_gb(el.gu_type, (size_t) el.blob_bytes, gb, pf_latent_,
+                                                         spec_exl3_scratch_, pf_expert_sum_, g.n_latent, g.n_ff_exp,
+                                                         g.activation_clamp, stream_)
+                    : basalt::kernels::iq_moe_relu2_grouped(el.gu_type, el.d_type, gb, pf_latent_q8_,
+                                                            pf_e_h_q8_, pf_expert_sum_,
+                                                            g.n_latent, g.n_ff_exp, g.activation_clamp, stream_);
+                if (!gb_ok) {
                     if (start_gi == 0) { grouped_ok = false; break; }
                     err = "grouped GPU MoE chunk failed";
                     return false;
@@ -574,7 +584,13 @@ bool NemoSession::forward_multi_batch(NemoSession* const* sess, const model::Dec
                 }
                 return true;
             }
-            // Fallback for unsupported quant types or >80 pairs.
+            // Fallback for unsupported quant types or >80 pairs.  The iq per-expert path cannot read type 166,
+            // and the grouped shape above covers every geometry a verify window routes: reaching it with EXL3 is
+            // a chunking defect, not a supported fallback.
+            if (use_exl3) {
+                err = "EXL3 verify expert chunking fell through to the unsupported per-expert path";
+                return false;
+            }
             if (cudaMemcpyAsync(pf_e_tok_ids_, etok_host, (size_t) running * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
                 cudaMemcpyAsync(pf_e_weights_, ew_host, (size_t) running * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
                 err = "spec expert assignment upload failed";
@@ -1115,13 +1131,19 @@ bool NemoSession::mtp_forward_batch(const int32_t* tokens, const uint16_t* prev_
             err = "MTP spec_cpu_sum_dev_ zero failed";
             return false;
         }
+        const bool mtp_exl3 = basalt::kernels::cpu::exl3_supported(mel.gu_type) && mel.gu_type == mel.d_type;
         auto flush_gb = [&](basalt::kernels::Relu2ExpertGroupBatch& gb, int& gp) -> bool {
             if (gb.n_experts == 0) return true;
             gb.start[gb.n_experts] = (uint8_t) gp;
-            if (!basalt::kernels::iq_moe_relu2_grouped(mel.gu_type, mel.d_type, gb, pf_latent_q8_,
-                                                       pf_e_h_q8_, spec_cpu_sum_dev_,
-                                                       g.n_latent, g.n_ff_exp, g.activation_clamp, stream_)) {
-                err = "MTP iq_moe_relu2_grouped(MXFP4) failed";
+            const bool ok = mtp_exl3
+                ? basalt::kernels::exl3_moe_relu2_gb(mel.gu_type, (size_t) mel.blob_bytes, gb, pf_latent_,
+                                                     spec_exl3_scratch_, spec_cpu_sum_dev_, g.n_latent, g.n_ff_exp,
+                                                     g.activation_clamp, stream_)
+                : basalt::kernels::iq_moe_relu2_grouped(mel.gu_type, mel.d_type, gb, pf_latent_q8_,
+                                                        pf_e_h_q8_, spec_cpu_sum_dev_,
+                                                        g.n_latent, g.n_ff_exp, g.activation_clamp, stream_);
+            if (!ok) {
+                err = "MTP grouped expert batch failed";
                 return false;
             }
             gb.n_experts = 0;

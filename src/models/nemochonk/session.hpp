@@ -296,6 +296,7 @@ private:
     int32_t* pf_mmq_tok_host_ = nullptr;
     float* pf_mmq_w_host_ = nullptr;
     int32_t* pf_exl3_ng_host_ = nullptr;     // pinned per-ring-slot group counts for the EXL3 grouped plan
+    uint8_t* spec_exl3_scratch_ = nullptr;     // EXL3 verify-shape scratch (kMaxPairs rows)
 
     // ---- Speculative decoding (T=2..8 batched verify + GDP rollback + native 1-layer repeated MTP) ----
     static constexpr int kMaxSpecWindow = 8;
