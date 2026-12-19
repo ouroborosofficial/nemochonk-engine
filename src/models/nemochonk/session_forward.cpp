@@ -9,6 +9,7 @@
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/model/beside.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -1042,7 +1043,7 @@ bool NemoSession::ensure_prefill_workspace(std::string& err) {
     return false;
 }
 
-bool NemoSession::prefill_batch_chunk(const int32_t* tokens, int64_t pos0, int B, std::string& err) {
+bool NemoSession::prefill_batch_chunk(const int32_t* tokens, int64_t pos0, int B, bool paced, std::string& err) {
     const Geometry& g = m_.geo();
     const int H = g.n_embd;
     static const bool kPfProf = []() {
@@ -1131,8 +1132,22 @@ bool NemoSession::prefill_batch_chunk(const int32_t* tokens, int64_t pos0, int B
         nk::f32_to_bf16(pf_ffn_h_, dst_bf16, B * rows, stream_);
     };
 
-    // 2. All 40 blocks in graph order.
+    // 2. All 40 blocks in graph order. When the chunk reads beside running decode windows (vLLM-style
+    // chunked-prefill pacing), every kPace blocks it first waits its share of the step budget: the windows'
+    // rounds find the card free at most a couple of nemochonk blocks (~60 ms at B=1024) apart instead of
+    // once per whole chunk (>1 s), which is what starved concurrent decode to ~0.5 tok/s before.
+    constexpr int kPace = 2;
     for (int b = 0; b < g.n_blocks; ++b) {
+        if (paced && b % kPace == 0) {
+            const int i = b / kPace;
+            // bound the launch queue to two slices: without this the stream ahead of the decode windows
+            // holds minutes of queued kernels, their rounds never complete, credit never arrives and the
+            // credit wait itself becomes the deadlock it was meant to prevent.
+            if (i >= 2) (void) cudaEventSynchronize(pf_pace_ev_[i % 2]);
+            model::beside_take(((int64_t) B * std::min(kPace, g.n_blocks - b) + g.n_blocks - 1) / g.n_blocks);
+        }
+        if (paced && (b % kPace == kPace - 1 || b + 1 == g.n_blocks))
+            (void) cudaEventRecord(pf_pace_ev_[(b / kPace) % 2], stream_);
         const Block& block = g.topo.blocks[(size_t) b];
         const NemoModel::ConnectionCoefs& cc = m_.coefs()[(size_t) b];
 

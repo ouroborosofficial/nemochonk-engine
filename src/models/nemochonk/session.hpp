@@ -62,7 +62,7 @@ private:
     bool accept_position(int64_t pos, std::string& err);
     bool forward_token(int32_t token, int64_t pos, bool need_head, std::string& err);
     bool ensure_prefill_workspace(std::string& err);
-    bool prefill_batch_chunk(const int32_t* tokens, int64_t pos0, int B, std::string& err);
+    bool prefill_batch_chunk(const int32_t* tokens, int64_t pos0, int B, bool paced, std::string& err);
     bool ensure_spec_workspace(std::string& err);
     bool verify_batch_window(const int32_t* tokens, int64_t pos0, int T, std::string& err);
     bool forward_multi_batch(NemoSession* const* sess, const model::DecodeRequest* reqs, int n_sess, std::string& err);
@@ -87,6 +87,7 @@ private:
     cudaStream_t control_stream_ = nullptr;   // tiny router copybacks, kept off the compute stream
     cudaEvent_t router_done_event_ = nullptr;
     cudaEvent_t router_copy_done_event_ = nullptr;
+    cudaEvent_t pf_pace_ev_[2] = {nullptr, nullptr};   // launch-depth throttle for paced (beside) prefill
     int64_t pos_ = 0;
     int64_t ctx_ = 0;
     int n_pages_ = 0;

@@ -57,6 +57,8 @@ NemoSession::~NemoSession() {
         (void) cudaStreamDestroy(control_stream_);
     }
     if (router_done_event_ != nullptr) (void) cudaEventDestroy(router_done_event_);
+    for (cudaEvent_t& ev : pf_pace_ev_)
+        if (ev != nullptr) (void) cudaEventDestroy(ev);
     if (router_copy_done_event_ != nullptr) (void) cudaEventDestroy(router_copy_done_event_);
     pf_mmq_ctx_.reset();
     for (auto it = allocations_.rbegin(); it != allocations_.rend(); ++it) cudaFree(*it);
@@ -108,6 +110,12 @@ bool NemoSession::init_device(std::string& err) {
     if (cudaError_t e = cudaEventCreateWithFlags(&router_copy_done_event_, cudaEventDisableTiming); e != cudaSuccess) {
         err = std::string("cudaEventCreate router copyback completion: ") + cudaGetErrorString(e);
         return false;
+    }
+    for (cudaEvent_t& ev : pf_pace_ev_) {
+        if (cudaError_t e = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming); e != cudaSuccess) {
+            err = std::string("cudaEventCreate prefill pace: ") + cudaGetErrorString(e);
+            return false;
+        }
     }
     if (cudaError_t e = cudaHostAlloc((void**) &router_host_pin_, 4096 + 40 * 768 * sizeof(float), cudaHostAllocDefault); e != cudaSuccess) {
         err = std::string("cudaHostAlloc router copyback staging: ") + cudaGetErrorString(e);
@@ -673,7 +681,7 @@ model::Result NemoSession::prefill_chunk(const model::PrefillRequest& r) {
                     if (m_.mtp_ready() && !mtp_sync_prefill(r.tokens + done, x_final_, r.pos + done, 1, err))
                         return {model::Status::Error, "nemochonk: " + err};
                 } else {
-                    if (!prefill_batch_chunk(r.tokens + done, r.pos + done, b, err))
+                    if (!prefill_batch_chunk(r.tokens + done, r.pos + done, b, r.beside, err))
                         return {model::Status::Error, "nemochonk: " + err};
                 }
                 done += b;
