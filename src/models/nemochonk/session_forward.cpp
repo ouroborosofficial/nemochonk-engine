@@ -855,7 +855,7 @@ bool NemoSession::ensure_prefill_workspace(std::string& err) {
     const size_t kQ8 = 36;  // sizeof(block_q8_1)
     auto align256 = [](size_t n) { return (n + 255ull) & ~255ull; };
 
-    for (int try_b : {kPrefillMaxB, 128, 64, 32}) {
+    for (int try_b : {kPrefillMaxB, 512, 256, 128, 64}) {
         const size_t B = (size_t) try_b;
         size_t total = 0;
         auto plan = [&](size_t bytes) -> size_t {

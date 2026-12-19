@@ -186,9 +186,12 @@ private:
     float* latent_host_ = nullptr;         // [768] fp32 pinned D2H latent for hybrid CPU MoE
     float* cpu_sum_host_ = nullptr;        // [768] fp32 pinned H2D CPU cold-miss sum
 
-    // Lazy batched prefill workspace (up to B=256, ~56 MiB device + ~1.7 MiB pinned host; gracefully falls back
-    // to 128/64 if VRAM is tight), allocated lazily on first multi-token prefill.
-    static constexpr int kPrefillMaxB = 256;
+    // Lazy batched prefill workspace (up to B=1024, ~224 MiB device + ~7 MiB pinned host; gracefully falls back
+    // to 512/256/128/64 if VRAM is tight), allocated lazily on first multi-token prefill. Larger chunks amortize
+    // cold-expert PCIe streaming across more tokens: expert-unique count saturates at 512/layer while the token
+    // count grows, so bytes-per-token streamed drops ~2x from B=256 to B=1024 (measured: prefill is ~91% MoE
+    // expert streaming at a 100% miss rate, ~16.9 GB per 256-token chunk).
+    static constexpr int kPrefillMaxB = 1024;
     static constexpr int kPfEmbdRing = 8;
     static constexpr int kPfEtokRing = 64;
     int pf_max_b_ = 0;
@@ -249,7 +252,10 @@ private:
     float* pf_e_weights_ = nullptr;
 
     // INT8 Tensor-Core MMQ prefill workspace (dense Q8_0 + batched Q3_K/Q2_K MoE).
-    static constexpr int kMmqGroupRows = 512;
+    // Rows per grouped MMQ launch. Must be >= kPrefillMaxB: a single hot expert can serve every token
+    // of a chunk (m <= B), and the gn==0 first-expert path of the group flush cannot split it. 512 was
+    // safe only while kPrefillMaxB was 256; at B=1024 a hot expert overflew the pinned/host device rings.
+    static constexpr int kMmqGroupRows = 1024;
     static constexpr int kMmqGroupExp = 64;
     static constexpr int kMmqMetaRing = 16;
     std::unique_ptr<basalt::prefill::mmq::Context> pf_mmq_ctx_;
