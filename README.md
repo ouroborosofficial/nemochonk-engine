@@ -1,3 +1,13 @@
+> [!IMPORTANT]
+> **This repository is superseded and archived.** Serving migrated to **upstream Basalt v0.9 + the type-166
+> EXL3 expert port** — faster, simpler, and the line that is actually maintained. The current recipe:
+>
+> ### → [Mistral 5 Nano EXL3 on a 16 GB GPU — the current recipe](https://github.com/ouroborosofficial/basalt/blob/mistral5-nvfp4-kv/docs/mistral5-exl3-16gb-recipe.md)
+>
+> Everything below is the original v0.8-fork experiment log, preserved as history: the numbers in it
+> (~55-140 tok/s decode) are the **pre-migration** ones — the current recipe measurably beats them
+> (228.8 tok/s solo decode, zero prefill starvation). Do not build on this; build on the link above.
+
 # NemoChonk Engine
 
 A high-performance local inference engine and asymmetric imatrix quantization toolkit for **Mistral 5 Nano (`NemoChonk-95B-A7B`)**, built on [Basalt](https://github.com/jesdga95/basalt) (`v0.8.0`).
